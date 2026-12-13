@@ -271,51 +271,60 @@ impl WriteLease<'_> {
     /// Other cooperating readers/writers cannot observe intermediate results.
     /// An I/O failure can leave some ranges written; no rollback is promised.
     pub fn write_disjoint(&mut self, regions: &[(u64, &[u8])], workers: usize) -> io::Result<()> {
-        if workers == 0 {
-            return Err(invalid("workers must be positive"));
-        }
-        let len = self.len()?;
-        let mut ranges = Vec::with_capacity(regions.len());
-        for &(start, data) in regions {
-            let end = checked_end(start, data.len())?;
-            if end > len {
-                return Err(invalid("range exceeds preallocated file length"));
-            }
-            if !data.is_empty() {
-                ranges.push((start, end));
-            }
-        }
-        ranges.sort_unstable();
-        if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err(invalid("overlapping write regions"));
-        }
-        if regions.is_empty() {
-            return Ok(());
-        }
-        let count = workers.min(regions.len()).min(64);
-        let file = self.file;
-        std::thread::scope(|scope| {
-            let mut tasks = Vec::with_capacity(count);
-            for chunk in regions.chunks(regions.len().div_ceil(count)) {
-                tasks.push(scope.spawn(move || -> io::Result<()> {
-                    for &(start, data) in chunk {
-                        write_all(file, start, data)?;
-                    }
-                    Ok(())
-                }));
-            }
-            let mut result = Ok(());
-            for task in tasks {
-                let r = task
-                    .join()
-                    .unwrap_or_else(|_| Err(io::Error::other("write worker panicked")));
-                if result.is_ok() {
-                    result = r;
-                }
-            }
-            result
-        })
+        write_regions(self.file, regions, workers)
     }
+}
+fn write_regions(file: &File, regions: &[(u64, &[u8])], workers: usize) -> io::Result<()> {
+    if workers == 0 {
+        return Err(invalid("workers must be positive"));
+    }
+    let len = file.metadata()?.len();
+    let mut ranges = Vec::with_capacity(regions.len());
+    for &(start, data) in regions {
+        let end = checked_end(start, data.len())?;
+        if end > len {
+            return Err(invalid("range exceeds preallocated file length"));
+        }
+        if !data.is_empty() {
+            ranges.push((start, end));
+        }
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+        return Err(invalid("overlapping write regions"));
+    }
+    if regions.is_empty() {
+        return Ok(());
+    }
+    let count = workers.min(regions.len()).min(64);
+    if count == 1 {
+        for &(start, data) in regions {
+            write_all(file, start, data)?;
+        }
+        return Ok(());
+    }
+
+    std::thread::scope(|scope| {
+        let mut tasks = Vec::with_capacity(count);
+        for chunk in regions.chunks(regions.len().div_ceil(count)) {
+            tasks.push(scope.spawn(move || -> io::Result<()> {
+                for &(start, data) in chunk {
+                    write_all(file, start, data)?;
+                }
+                Ok(())
+            }));
+        }
+        let mut result = Ok(());
+        for task in tasks {
+            let r = task
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("write worker panicked")));
+            if result.is_ok() {
+                result = r;
+            }
+        }
+        result
+    })
 }
 
 /// Independent cursor over a read lease, implementing ordinary Rust Read/Seek.
@@ -638,3 +647,10 @@ mod tests {
         assert_eq!(f.len().unwrap(), 3);
     }
 }
+
+mod path_file;
+mod snapshot;
+pub use path_file::{LockProtocol, PathFile, PathLease};
+pub use snapshot::build_snapshot;
+#[cfg(test)]
+mod upgrade_tests;

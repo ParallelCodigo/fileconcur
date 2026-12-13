@@ -65,3 +65,47 @@ Tests exercise concurrent readers, blocked writers, independent cursors, overlap
 ## License
 
 MIT.
+
+## New in 0.2.0: replacement-aware and read-only access
+
+The original SharedFile API remains available for files that are never replaced while handles exist. For a database that periodically replaces its data file, use PathFile instead. It opens the current generation only after obtaining the coordination lock; no data handle is retained between leases.
+
+```rust
+use fileconcur::{PathFile, LockProtocol};
+let file = PathFile::new("example.dat", LockProtocol::Injekt)?;
+let mut lease = file.create_or_write()?;
+lease.append(b"example")?;
+lease.sync_all()?;
+# Ok::<(), std::io::Error>(())
+```
+
+The Injekt protocol uses the exact existing .injekt-lock sidecar. It only coordinates I/O; do not edit actual Injekt database bytes directly. The database engine must own serialization, validation and recovery. For cooperating replacement, use with_exclusive_path and publish the prepared snapshot inside the callback. Do not acquire a nested lease in that callback. For read-only data access use PathFile::read_only; the sidecar directory still requires write access. Canonical paths and sidecars must remain stable; renaming the database itself, changing symlinks, hard-link aliases and noncooperating replacement are unsupported.
+
+### Opt-in range coordination
+
+```rust
+use fileconcur::{PathFile, LockProtocol};
+let file = PathFile::new("blocks.bin", LockProtocol::Striped)?;
+file.create_or_write()?.set_len(131072)?;
+let mut left = file.write_range(0..8)?;
+let mut right = file.try_write_range(65536..65544)?;
+left.write_all_at(0,b"abcdefgh")?;
+right.write_all_at(65536,b"ijklmnop")?;
+drop(left);
+drop(right);
+file.write()?.sync_all()?;
+# Ok::<(), std::io::Error>(())
+```
+
+The separate Striped protocol maps 64 KiB blocks onto 32 persistent sidecar locks. Conflicting stripes serialize; disjoint stripes can proceed concurrently across processes. Hash collisions can conservatively serialize unrelated ranges. Whole-file reads lock all stripes in ascending order, and whole-file writes lock the gate exclusively. Range leases cannot resize, append, or sync the entire file. Use a whole write lease after dropping range leases for sync. Do not nest or upgrade leases; multiple acquisitions should use nonblocking attempts or a consistent global order. All users of a file must choose the same protocol: Striped must never be mixed with Native or Injekt. Injekt compatibility mode intentionally does not support range leases.
+
+### Private snapshot construction
+
+```rust
+fileconcur::build_snapshot("unique-private.tmp", 8, &[(0,b"ABCD"),(4,b"EFGH")], 2)?;
+# Ok::<(), std::io::Error>(())
+```
+
+Validates exact coverage before creating a new file, writes with bounded workers, syncs and closes it. It never overwrites an existing path. Use a unique private temporary file: this is not an atomic publication API. The caller must handle the database lock, checksums, publication and directory durability. In-place writes still have no rollback. No external dependencies or unsafe Rust were added.
+
+Windows tests cover compatibility, replacement, read-only data, stripe contention across processes and snapshot validation. Unix builds and performance remain to be verified.
