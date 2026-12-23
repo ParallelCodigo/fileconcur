@@ -8,9 +8,11 @@ use std::{
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
+        static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let p = std::env::temp_dir().join(format!(
-            "fileconcur-v2-{}-{}",
+            "fileconcur-v2-{}-{}-{}",
             std::process::id(),
+            ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -99,6 +101,7 @@ fn exact_injekt_sidecar_and_process() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    legacy.unlock().unwrap();
     drop(legacy);
     assert!(f.try_read().is_ok());
 }

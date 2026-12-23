@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0 — 2026-12-23
+
+This release combines the concurrency, performance and publication work planned after 0.2.0.
+
+- Added timed leases, configurable backoff, clone-local writer preference and contention statistics. Typed failure details are available through `FileError::get`.
+- Added ordered multi-file and multi-range acquisition, persistent striped layout checks and a `FileOptions` builder. The default mapping remains 32 stripes of 64 KiB each.
+- Added parallel borrowed reads, batched reads and writes, buffered cursors, adaptive worker limits and `IoPool` for repeated owned batches. Ordered batches skip the span scratch allocation.
+- Added `atomic_update`, `publish_snapshot`, CRC-32 validation, configurable durability and recovery of abandoned working copies. Directory sync is Unix-only. A post-rename sync failure is distinguishable from a rejected update.
+- Added executor-neutral optional `async` methods without dependencies, cross-platform CI, workload benchmarks and a separate comparison crate.
+- Explicitly release OS locks when guards drop. Test pre-publication errors, process interruption, post-rename failure, concurrent contention and layout mismatch.
+- Reserve the staging marker and temporary file suffixes. Upgrade all striped clients before selecting a custom layout. Keep `SharedFile` handles away from replaced paths.
+
 ## 0.2.0 — 2026-12-13
 
 - Added replacement-aware `PathFile` and owned `PathLease`, reopening the current pathname after acquiring a sidecar lock instead of keeping stale data descriptors between leases.

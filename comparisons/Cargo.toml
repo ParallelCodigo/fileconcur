@@ -1,0 +1,13 @@
+[package]
+name = "fileconcur-comparisons"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+fileconcur = { path = ".." }
+fs2 = "0.4.3"
+fs4 = "0.13.1"
+memmap2 = "0.9"
+parking_lot = "0.12"

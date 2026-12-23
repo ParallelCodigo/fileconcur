@@ -1,14 +1,18 @@
 //! Replacement-aware path leases and opt-in striped range coordination.
-use crate::{checked_end, invalid, read_exact, write_all, write_regions};
+use crate::{
+    FileError, LockStats, checked_end, invalid,
+    locking::{Attempt, Guard, Policy, Wait},
+    options::{Layout, MAX_STRIPES},
+    read_exact, write_all, write_regions,
+};
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
     ops::Range,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
-
-const STRIPES: usize = 32;
-const BLOCK: u64 = 64 * 1024;
 
 /// The locking protocol must be identical for every cooperating caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +21,7 @@ pub enum LockProtocol {
     Native,
     /// Uses Injekt2's exact persistent .injekt-lock sidecar. No range leases.
     Injekt,
-    /// Opt-in 64 KiB hashed stripes; NOT compatible with Native or Injekt.
+    /// Hashed stripes (default 32 × 64 KiB), incompatible with Native and Injekt.
     Striped,
 }
 impl LockProtocol {
@@ -29,12 +33,12 @@ impl LockProtocol {
         }
     }
 }
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut n = path.as_os_str().to_os_string();
     n.push(suffix);
     n.into()
 }
-fn canonical(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn canonical(path: &Path) -> io::Result<PathBuf> {
     match path.canonicalize() {
         Ok(p) => Ok(p),
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -53,53 +57,17 @@ fn canonical(path: &Path) -> io::Result<PathBuf> {
         Err(e) => Err(e),
     }
 }
-fn reserved(path: &Path) -> bool {
-    let p = path.as_os_str().to_string_lossy().to_ascii_lowercase();
+pub(crate) fn reserved(path: &Path) -> bool {
+    let p = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
     p.ends_with(".fileconcur-lock")
         || p.ends_with(".injekt-lock")
         || p.contains(".fileconcur-range-lock")
-}
-fn lock(path: &Path, exclusive: bool, blocking: bool) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    if blocking {
-        if exclusive {
-            file.lock()?;
-        } else {
-            file.lock_shared()?;
-        }
-    } else {
-        (if exclusive {
-            file.try_lock()
-        } else {
-            file.try_lock_shared()
-        })
-        .map_err(|e| match e {
-            TryLockError::WouldBlock => io::Error::from(ErrorKind::WouldBlock),
-            TryLockError::Error(e) => e,
-        })?;
-    }
-    Ok(file)
-}
-fn stripes(range: &Range<u64>) -> io::Result<Vec<usize>> {
-    if range.start >= range.end {
-        return Err(invalid("range must be nonempty"));
-    }
-    let first = range.start / BLOCK;
-    let last = (range.end - 1) / BLOCK;
-    if last - first >= STRIPES as u64 - 1 {
-        return Ok((0..STRIPES).collect());
-    }
-    let mut ids: Vec<_> = (first..=last)
-        .map(|n| (n % STRIPES as u64) as usize)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(ids)
+        || p.ends_with(".fileconcur-stage")
+        || p.ends_with(".fileconcur-stage.tmp")
 }
 /// A path-based handle: opens the current data generation only after acquiring
 /// its coordination lock. No data descriptor is retained between leases.
@@ -109,7 +77,11 @@ fn stripes(range: &Range<u64>) -> io::Result<Vec<usize>> {
 pub struct PathFile {
     path: PathBuf,
     protocol: LockProtocol,
-    read_only: bool,
+    pub(crate) read_only: bool,
+    pub(crate) policy: Policy,
+    pub(crate) layout: Layout,
+    pub(crate) workers: Option<usize>,
+    layout_checked: Arc<OnceLock<()>>,
 }
 impl PathFile {
     /// Resolve a path, including a not-yet-created regular file.
@@ -123,6 +95,10 @@ impl PathFile {
             path,
             protocol,
             read_only: false,
+            policy: Policy::default(),
+            layout: Layout::default(),
+            workers: None,
+            layout_checked: Arc::new(OnceLock::new()),
         })
     }
     /// Data file is opened read-only. Sidecar directory still needs write access.
@@ -131,52 +107,104 @@ impl PathFile {
         f.read_only = true;
         Ok(f)
     }
+    /// Canonical data pathname.
     pub fn path(&self) -> &Path {
         &self.path
     }
+    /// Persistent sidecar shared by cooperating processes.
     pub fn lock_path(&self) -> PathBuf {
         sibling(&self.path, self.protocol.suffix())
     }
-    fn locks(
-        &self,
-        exclusive: bool,
-        blocking: bool,
-        range: Option<&Range<u64>>,
-    ) -> io::Result<Vec<File>> {
-        if range.is_some() && self.protocol != LockProtocol::Striped {
+    /// Inspect lock attempts shared across clones.
+    pub fn stats(&self) -> LockStats {
+        self.policy.stats()
+    }
+
+    // The descriptor is immutable once initialized. Take a shared lock first so
+    // concurrent readers in separate processes need not serialize initialization checks.
+    fn check_layout(&self, attempt: &mut Attempt<'_>, gate: &Path) -> io::Result<()> {
+        if self.layout_checked.get().is_some() {
+            return Ok(());
+        }
+        let marker = sibling(gate, ".layout");
+        let expected = format!(
+            "fileconcur-v1 {} {}\n",
+            self.layout.stripes, self.layout.block
+        );
+        let mut guard = attempt.lock(&marker, false)?;
+        if guard.0.metadata()?.len() == 0 {
+            drop(guard);
+            guard = attempt.lock(&marker, true)?;
+            if guard.0.metadata()?.len() == 0 {
+                write_all(&guard.0, 0, expected.as_bytes())?;
+                guard.0.sync_all()?;
+            }
+        }
+        let mut bytes = [0; 64];
+        if guard.0.metadata()?.len() != expected.len() as u64 {
+            return Err(FileError::LayoutMismatch.into_io());
+        }
+        read_exact(&guard.0, 0, &mut bytes[..expected.len()])?;
+        if &bytes[..expected.len()] != expected.as_bytes() {
+            return Err(FileError::LayoutMismatch.into_io());
+        }
+        let _ = self.layout_checked.set(());
+        Ok(())
+    }
+    fn locks(&self, exclusive: bool, wait: Wait, ranges: &[Range<u64>]) -> io::Result<Vec<Guard>> {
+        let whole = ranges.is_empty();
+        if !whole && self.protocol != LockProtocol::Striped {
             return Err(invalid("range leases require Striped protocol"));
         }
         if exclusive && self.read_only {
-            return Err(io::Error::from(ErrorKind::PermissionDenied));
+            return Err(ErrorKind::PermissionDenied.into());
         }
-        let mut locks = vec![lock(
-            &self.lock_path(),
-            exclusive && range.is_none(),
-            blocking,
-        )?];
-        if self.protocol == LockProtocol::Striped && (!exclusive || range.is_some()) {
-            let ids = match range {
-                Some(r) => stripes(r)?,
-                None => (0..STRIPES).collect(),
-            };
-            for id in ids {
-                locks.push(lock(
-                    &sibling(&self.lock_path(), &format!(".{id:02}")),
-                    exclusive,
-                    blocking,
-                )?);
+        let mut attempt = self.policy.start(wait, exclusive && whole);
+        if !exclusive {
+            attempt.admit_reader()?
+        }
+        let gate = self.lock_path();
+        let mut locks = vec![attempt.lock(&gate, exclusive && whole)?];
+        if self.protocol == LockProtocol::Striped {
+            self.check_layout(&mut attempt, &gate)?;
+            if !exclusive || !whole {
+                let mut used = [false; MAX_STRIPES];
+                let n = self.layout.stripes;
+                if whole {
+                    used[..n].fill(true)
+                }
+                for r in ranges {
+                    let first = r.start / self.layout.block;
+                    let last = (r.end - 1) / self.layout.block;
+                    if last - first >= n as u64 - 1 {
+                        used[..n].fill(true);
+                        break;
+                    }
+                    for i in first..=last {
+                        used[(i % n as u64) as usize] = true
+                    }
+                }
+                // A global stripe order precludes cycles. Deduplicate collisions,
+                // even across ranges, and never release a partially acquired set to callers.
+                locks.reserve(used[..n].iter().filter(|&&v| v).count());
+                for (id, &needed) in used[..n].iter().enumerate() {
+                    if needed {
+                        locks.push(attempt.lock(&sibling(&gate, &format!(".{id:02}")), exclusive)?);
+                    }
+                }
             }
         }
+        attempt.finish();
         Ok(locks)
     }
     fn lease(
         &self,
         exclusive: bool,
-        blocking: bool,
-        range: Option<Range<u64>>,
+        wait: Wait,
+        ranges: Vec<Range<u64>>,
         create: bool,
     ) -> io::Result<PathLease> {
-        let locks = self.locks(exclusive, blocking, range.as_ref())?;
+        let locks = self.locks(exclusive, wait, &ranges)?;
         let file = OpenOptions::new()
             .read(true)
             .write(exclusive)
@@ -187,83 +215,172 @@ impl PathFile {
         if !meta.is_file() {
             return Err(invalid("regular files only"));
         }
-        if range.as_ref().is_some_and(|r| r.end > meta.len()) {
+        if ranges.last().is_some_and(|r| r.end > meta.len()) {
             return Err(invalid("range exceeds existing file"));
         }
         Ok(PathLease {
             file,
             _locks: locks,
-            range,
+            ranges,
             exclusive,
         })
     }
+    /// Read the current generation, waiting for writers.
     pub fn read(&self) -> io::Result<PathLease> {
-        self.lease(false, true, None, false)
+        self.lease(false, Wait::Default, vec![], false)
     }
+    /// Fail with WouldBlock if the shared lock is busy.
     pub fn try_read(&self) -> io::Result<PathLease> {
-        self.lease(false, false, None, false)
+        self.lease(false, Wait::Try, vec![], false)
     }
+    /// Acquire exclusive access to an existing generation.
     pub fn write(&self) -> io::Result<PathLease> {
-        self.lease(true, true, None, false)
+        self.lease(true, Wait::Default, vec![], false)
     }
+    /// Fail with WouldBlock if the exclusive lock is busy.
     pub fn try_write(&self) -> io::Result<PathLease> {
-        self.lease(true, false, None, false)
+        self.lease(true, Wait::Try, vec![], false)
     }
+    /// Bound total lock wait for a whole-file read.
+    pub fn read_timeout(&self, d: Duration) -> io::Result<PathLease> {
+        self.lease(false, Wait::Timed(d), vec![], false)
+    }
+    /// Bound total lock wait for a whole-file write.
+    pub fn write_timeout(&self, d: Duration) -> io::Result<PathLease> {
+        self.lease(true, Wait::Timed(d), vec![], false)
+    }
+    /// Exclusively open or create the file without truncation.
     pub fn create_or_write(&self) -> io::Result<PathLease> {
-        self.lease(true, true, None, true)
+        self.lease(true, Wait::Default, vec![], true)
     }
+    fn ranges(
+        &self,
+        exclusive: bool,
+        wait: Wait,
+        requested: &[Range<u64>],
+    ) -> io::Result<PathLease> {
+        if requested.is_empty() || requested.iter().any(Range::is_empty) {
+            return Err(invalid("empty range set or range"));
+        }
+        let mut ranges = requested.to_vec();
+        ranges.sort_unstable_by_key(|r| r.start);
+        ranges.dedup_by(|next, prev| {
+            if next.start <= prev.end {
+                prev.end = prev.end.max(next.end);
+                true
+            } else {
+                false
+            }
+        });
+        self.lease(exclusive, wait, ranges, false)
+    }
+    /// Read a nonempty byte range of an existing striped file.
     pub fn read_range(&self, r: Range<u64>) -> io::Result<PathLease> {
-        self.lease(false, true, Some(r), false)
+        self.read_ranges(&[r])
     }
+    /// Try a shared range without waiting.
     pub fn try_read_range(&self, r: Range<u64>) -> io::Result<PathLease> {
-        self.lease(false, false, Some(r), false)
+        self.try_read_ranges(&[r])
     }
+    /// Write a nonempty byte range of an existing striped file.
     pub fn write_range(&self, r: Range<u64>) -> io::Result<PathLease> {
-        self.lease(true, true, Some(r), false)
+        self.write_ranges(&[r])
     }
+    /// Try an exclusive range without waiting.
     pub fn try_write_range(&self, r: Range<u64>) -> io::Result<PathLease> {
-        self.lease(true, false, Some(r), false)
+        self.try_write_ranges(&[r])
     }
-    /// Hold the exact whole-file exclusive coordination lock without keeping
-    /// a data handle open. Useful for cooperating atomic replacement.
-    /// Callback must not acquire another lease in the same domain.
+    /// Read the union of ranges in one ordered acquisition. Gaps stay inaccessible.
+    pub fn read_ranges(&self, r: &[Range<u64>]) -> io::Result<PathLease> {
+        self.ranges(false, Wait::Default, r)
+    }
+    /// Write the union of ranges in one ordered acquisition. Gaps stay inaccessible.
+    pub fn write_ranges(&self, r: &[Range<u64>]) -> io::Result<PathLease> {
+        self.ranges(true, Wait::Default, r)
+    }
+    /// Attempt a shared range set without blocking.
+    pub fn try_read_ranges(&self, r: &[Range<u64>]) -> io::Result<PathLease> {
+        self.ranges(false, Wait::Try, r)
+    }
+    /// Attempt an exclusive range set without blocking.
+    pub fn try_write_ranges(&self, r: &[Range<u64>]) -> io::Result<PathLease> {
+        self.ranges(true, Wait::Try, r)
+    }
+    /// Time-bounded shared range acquisition with a single budget.
+    pub fn read_ranges_timeout(&self, r: &[Range<u64>], d: Duration) -> io::Result<PathLease> {
+        self.ranges(false, Wait::Timed(d), r)
+    }
+    /// Time-bounded exclusive range acquisition with a single budget.
+    pub fn write_ranges_timeout(&self, r: &[Range<u64>], d: Duration) -> io::Result<PathLease> {
+        self.ranges(true, Wait::Timed(d), r)
+    }
+    /// Hold the whole-file exclusive coordination lock without opening data.
+    /// Never acquire another lease in this callback.
     pub fn with_exclusive_path<T>(&self, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
-        let _locks = self.locks(true, true, None)?;
+        let _locks = self.locks(true, Wait::Default, &[])?;
         f(&self.path)
+    }
+    /// Acquire whole write leases for multiple existing files in canonical order.
+    /// Leases are returned in argument order. Duplicate paths are rejected.
+    /// All callers must use this ordering and hold no prior leases.
+    pub fn write_many(files: &[&Self]) -> io::Result<Vec<PathLease>> {
+        Self::many(files, true)
+    }
+    /// Acquire whole read leases in canonical order and return them in argument order.
+    pub fn read_many(files: &[&Self]) -> io::Result<Vec<PathLease>> {
+        Self::many(files, false)
+    }
+    fn many(files: &[&Self], write: bool) -> io::Result<Vec<PathLease>> {
+        let mut order: Vec<_> = files.iter().enumerate().collect();
+        order.sort_unstable_by(|a, b| a.1.path.cmp(&b.1.path));
+        if order.windows(2).any(|p| p[0].1.path == p[1].1.path) {
+            return Err(invalid("duplicate file in lease set"));
+        }
+        let mut leases = Vec::with_capacity(files.len());
+        for (i, f) in order {
+            leases.push((i, if write { f.write()? } else { f.read()? }))
+        }
+        leases.sort_unstable_by_key(|x| x.0);
+        Ok(leases.into_iter().map(|x| x.1).collect())
     }
 }
 /// Owned lease over one current file generation. Data closes before locks.
 pub struct PathLease {
-    file: File,
-    _locks: Vec<File>,
-    range: Option<Range<u64>>,
+    pub(crate) file: File,
+    _locks: Vec<Guard>,
+    pub(crate) ranges: Vec<Range<u64>>,
     exclusive: bool,
 }
 impl PathLease {
+    /// Return the current file length in bytes.
     pub fn len(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
     }
+    /// Return true if the data file has length zero.
     pub fn is_empty(&self) -> io::Result<bool> {
         Ok(self.len()? == 0)
     }
-    fn check(&self, offset: u64, len: usize, write: bool) -> io::Result<()> {
+    pub(crate) fn check(&self, offset: u64, len: usize, write: bool) -> io::Result<()> {
         if write && !self.exclusive {
             return Err(io::Error::from(ErrorKind::PermissionDenied));
         }
         let end = checked_end(offset, len)?;
-        if self
-            .range
-            .as_ref()
-            .is_some_and(|r| offset < r.start || end > r.end)
+        if !self.ranges.is_empty()
+            && !self
+                .ranges
+                .iter()
+                .any(|r| offset >= r.start && end <= r.end)
         {
             return Err(invalid("operation outside leased range"));
         }
         Ok(())
     }
+    /// Fill the buffer at an absolute byte offset or return an error on short input.
     pub fn read_exact_at(&self, offset: u64, b: &mut [u8]) -> io::Result<()> {
         self.check(offset, b.len(), false)?;
         read_exact(&self.file, offset, b)
     }
+    /// Write every byte at the supplied absolute offset. I/O errors may leave partial changes.
     pub fn write_all_at(&mut self, offset: u64, b: &[u8]) -> io::Result<()> {
         self.check(offset, b.len(), true)?;
         write_all(&self.file, offset, b)
@@ -272,25 +389,29 @@ impl PathLease {
         if !self.exclusive {
             return Err(io::Error::from(ErrorKind::PermissionDenied));
         }
-        if self.range.is_some() {
+        if !self.ranges.is_empty() {
             return Err(invalid("requires whole-file exclusive lease"));
         }
         Ok(())
     }
+    /// Truncate or extend the whole file while holding exclusive access.
     pub fn set_len(&mut self, len: u64) -> io::Result<()> {
         self.whole_write()?;
         self.file.set_len(len)
     }
+    /// Append under a whole-file exclusive lock and return the starting offset.
     pub fn append(&mut self, b: &[u8]) -> io::Result<u64> {
         self.whole_write()?;
         let n = self.len()?;
         self.write_all_at(n, b)?;
         Ok(n)
     }
+    /// Request data and metadata synchronization under a whole-file write lock.
     pub fn sync_all(&mut self) -> io::Result<()> {
         self.whole_write()?;
         self.file.sync_all()
     }
+    /// Validate and write preallocated nonoverlapping regions under a whole-file write lease.
     pub fn write_disjoint(&mut self, regions: &[(u64, &[u8])], workers: usize) -> io::Result<()> {
         self.whole_write()?;
         write_regions(&self.file, regions, workers)

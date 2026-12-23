@@ -1,10 +1,36 @@
-//! Cooperative concurrent local-file access. See the README for the locking protocol.
+//! Cooperative concurrent access to local files on Unix and Windows.
+//!
+//! * [`SharedFile`] shares one stable handle. [`ReadLease`] and [`WriteLease`] support
+//!   positioned operations, buffered cursors and disjoint batches.
+//! * [`PathFile`] reopens data after locking. Use it for byte ranges,
+//!   [`PathFile::atomic_update`] and [`PathFile::publish_snapshot`].
+//! * [`FileOptions`] selects timeouts, worker caps, writer preference and stripe layout.
+//! * [`IoPool`] reuses workers for repeated batches. The optional `async` feature
+//!   runs complete operations on background threads.
+//!
+//! All users must share a canonical path, [`LockProtocol`] and stripe layout in a
+//! trusted local directory. Keep sidecars in place. Never nest or upgrade leases.
+//! Ordinary writes may be partial on failure. Atomic publication requires a
+//! filesystem that supports same-directory replacement. Never keep stable
+//! handles open across replacement. See the repository README for migration.
+//!
+//! ```no_run
+//! # use fileconcur::SharedFile;
+//! # use std::time::Duration;
+//! let f = SharedFile::open("messages.bin")?;
+//! let mut w = f.write_timeout(Duration::from_secs(2))?;
+//! w.append(b"hello")?;
+//! w.sync_all()?;
+//! # Ok::<(), std::io::Error>(())
+//! ```
+#![deny(missing_docs)]
 #![forbid(unsafe_code)]
 use std::{
-    fs::{File, OpenOptions, TryLockError},
+    fs::{File, OpenOptions},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 #[cfg(not(any(unix, windows)))]
@@ -13,6 +39,12 @@ compile_error!("fileconcur currently supports Unix and Windows");
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
+
+mod locking;
+mod options;
+pub use locking::{Backoff, FileError, LockStats};
+use locking::{Guard, Policy, Wait};
+pub use options::FileOptions;
 
 const SUFFIX: &str = ".fileconcur-lock";
 fn invalid(s: &str) -> io::Error {
@@ -87,6 +119,8 @@ struct Inner {
     file: File,
     path: PathBuf,
     lock_path: PathBuf,
+    policy: Policy,
+    workers: Option<usize>,
 }
 /// A cheaply cloneable file handle. Clones share one open data handle.
 /// All cooperating instances must use the same canonical path and protocol.
@@ -96,38 +130,34 @@ pub struct SharedFile(Arc<Inner>);
 impl SharedFile {
     /// Open an existing regular file for read/write, or create it without truncation.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::open_impl(path.as_ref(), true)
+        Self::open_impl(path.as_ref(), true, Policy::default(), None)
     }
     /// Open an existing regular file without creating missing data.
     pub fn open_existing(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::open_impl(path.as_ref(), false)
+        Self::open_impl(path.as_ref(), false, Policy::default(), None)
     }
-    fn open_impl(path: &Path, create: bool) -> io::Result<Self> {
-        if path
-            .as_os_str()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(SUFFIX)
-        {
-            return Err(invalid("reserved lock-file suffix"));
+    fn open_impl(
+        path: &Path,
+        create: bool,
+        policy: Policy,
+        workers: Option<usize>,
+    ) -> io::Result<Self> {
+        let path = path_file::canonical(path)?;
+        if path_file::reserved(&path) {
+            return Err(invalid("reserved coordination path"));
         }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(create)
             .truncate(false)
-            .open(path)?;
+            .open(&path)?;
         if !file.metadata()?.is_file() {
             return Err(invalid("regular files only"));
         }
         let path = path.canonicalize()?;
-        if path
-            .as_os_str()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(SUFFIX)
-        {
-            return Err(invalid("reserved lock-file suffix"));
+        if path_file::reserved(&path) {
+            return Err(invalid("reserved coordination path"));
         }
         let mut name = path.as_os_str().to_os_string();
         name.push(SUFFIX);
@@ -136,69 +166,74 @@ impl SharedFile {
             file,
             path,
             lock_path,
+            policy,
+            workers,
         })))
     }
+    /// Canonical pathname associated with this handle.
     pub fn path(&self) -> &Path {
         &self.0.path
     }
-    fn lock(&self, write: bool, blocking: bool) -> io::Result<File> {
-        // Independently open each lease's sidecar handle; never duplicate a locked handle.
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.0.lock_path)?;
-        if blocking {
-            if write {
-                f.lock()?;
-            } else {
-                f.lock_shared()?;
-            }
-        } else {
-            let r = if write {
-                f.try_lock()
-            } else {
-                f.try_lock_shared()
-            };
-            r.map_err(|e| match e {
-                TryLockError::WouldBlock => io::Error::from(ErrorKind::WouldBlock),
-                TryLockError::Error(e) => e,
-            })?;
+    fn lock(&self, write: bool, wait: Wait) -> io::Result<Guard> {
+        let mut attempt = self.0.policy.start(wait, write);
+        if !write {
+            attempt.admit_reader()?;
         }
-        Ok(f)
+        let guard = attempt.lock(&self.0.lock_path, write)?;
+        attempt.finish();
+        Ok(guard)
+    }
+    /// Inspect local lock attempts, waits and timeouts.
+    pub fn stats(&self) -> LockStats {
+        self.0.policy.stats()
+    }
+    /// Wait up to the given duration for a shared lease.
+    pub fn read_timeout(&self, d: Duration) -> io::Result<ReadLease<'_>> {
+        Ok(ReadLease {
+            file: &self.0.file,
+            _lock: self.lock(false, Wait::Timed(d))?,
+        })
+    }
+    /// Wait up to the given duration for an exclusive lease.
+    pub fn write_timeout(&self, d: Duration) -> io::Result<WriteLease<'_>> {
+        Ok(WriteLease {
+            file: &self.0.file,
+            _lock: self.lock(true, Wait::Timed(d))?,
+        })
     }
     /// Acquire a shared lease. Other readers can proceed concurrently.
     pub fn read(&self) -> io::Result<ReadLease<'_>> {
         Ok(ReadLease {
             file: &self.0.file,
-            _lock: self.lock(false, true)?,
+            _lock: self.lock(false, Wait::Default)?,
         })
     }
     /// Acquire an exclusive lease for a multi-step operation.
     pub fn write(&self) -> io::Result<WriteLease<'_>> {
         Ok(WriteLease {
             file: &self.0.file,
-            _lock: self.lock(true, true)?,
+            _lock: self.lock(true, Wait::Default)?,
         })
     }
     /// Nonblocking shared lease; contention returns WouldBlock.
     pub fn try_read(&self) -> io::Result<ReadLease<'_>> {
         Ok(ReadLease {
             file: &self.0.file,
-            _lock: self.lock(false, false)?,
+            _lock: self.lock(false, Wait::Try)?,
         })
     }
     /// Nonblocking exclusive lease; contention returns WouldBlock.
     pub fn try_write(&self) -> io::Result<WriteLease<'_>> {
         Ok(WriteLease {
             file: &self.0.file,
-            _lock: self.lock(true, false)?,
+            _lock: self.lock(true, Wait::Try)?,
         })
     }
+    /// Fill the buffer at an absolute byte offset or return an error on short input.
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.read()?.read_exact_at(offset, buf)
     }
+    /// Write every byte at the supplied absolute offset. I/O errors may leave partial changes.
     pub fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         self.write()?.write_all_at(offset, buf)
     }
@@ -206,12 +241,15 @@ impl SharedFile {
     pub fn append(&self, buf: &[u8]) -> io::Result<u64> {
         self.write()?.append(buf)
     }
+    /// Return the current file length in bytes.
     pub fn len(&self) -> io::Result<u64> {
         self.read()?.len()
     }
+    /// Return true if the data file has length zero.
     pub fn is_empty(&self) -> io::Result<bool> {
         Ok(self.len()? == 0)
     }
+    /// Request data and metadata synchronization under a whole-file write lock.
     pub fn sync_all(&self) -> io::Result<()> {
         self.write()?.sync_all()
     }
@@ -219,19 +257,23 @@ impl SharedFile {
 /// A shared read lease; dropping it closes the unique sidecar lock handle.
 pub struct ReadLease<'a> {
     file: &'a File,
-    _lock: File,
+    _lock: Guard,
 }
 impl ReadLease<'_> {
+    /// Return the current file length in bytes.
     pub fn len(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
     }
+    /// Return true if the data file has length zero.
     pub fn is_empty(&self) -> io::Result<bool> {
         Ok(self.len()? == 0)
     }
+    /// Read up to the buffer length at an absolute offset, returning the count.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         checked_end(offset, buf.len())?;
         read_at(self.file, buf, offset)
     }
+    /// Fill the buffer at an absolute byte offset or return an error on short input.
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         read_exact(self.file, offset, buf)
     }
@@ -240,29 +282,36 @@ impl ReadLease<'_> {
 /// A lease is a synchronization boundary, NOT a rollback transaction.
 pub struct WriteLease<'a> {
     file: &'a File,
-    _lock: File,
+    _lock: Guard,
 }
 impl WriteLease<'_> {
+    /// Return the current file length in bytes.
     pub fn len(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
     }
+    /// Return true if the data file has length zero.
     pub fn is_empty(&self) -> io::Result<bool> {
         Ok(self.len()? == 0)
     }
+    /// Fill the buffer at an absolute byte offset or return an error on short input.
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         read_exact(self.file, offset, buf)
     }
+    /// Write every byte at the supplied absolute offset. I/O errors may leave partial changes.
     pub fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
         write_all(self.file, offset, buf)
     }
+    /// Truncate or extend the whole file while holding exclusive access.
     pub fn set_len(&mut self, len: u64) -> io::Result<()> {
         self.file.set_len(len)
     }
+    /// Append under a whole-file exclusive lock and return the starting offset.
     pub fn append(&mut self, buf: &[u8]) -> io::Result<u64> {
         let offset = self.len()?;
         self.write_all_at(offset, buf)?;
         Ok(offset)
     }
+    /// Request data and metadata synchronization under a whole-file write lock.
     pub fn sync_all(&mut self) -> io::Result<()> {
         self.file.sync_all()
     }
@@ -274,58 +323,9 @@ impl WriteLease<'_> {
         write_regions(self.file, regions, workers)
     }
 }
-fn write_regions(file: &File, regions: &[(u64, &[u8])], workers: usize) -> io::Result<()> {
-    if workers == 0 {
-        return Err(invalid("workers must be positive"));
-    }
-    let len = file.metadata()?.len();
-    let mut ranges = Vec::with_capacity(regions.len());
-    for &(start, data) in regions {
-        let end = checked_end(start, data.len())?;
-        if end > len {
-            return Err(invalid("range exceeds preallocated file length"));
-        }
-        if !data.is_empty() {
-            ranges.push((start, end));
-        }
-    }
-    ranges.sort_unstable();
-    if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-        return Err(invalid("overlapping write regions"));
-    }
-    if regions.is_empty() {
-        return Ok(());
-    }
-    let count = workers.min(regions.len()).min(64);
-    if count == 1 {
-        for &(start, data) in regions {
-            write_all(file, start, data)?;
-        }
-        return Ok(());
-    }
-
-    std::thread::scope(|scope| {
-        let mut tasks = Vec::with_capacity(count);
-        for chunk in regions.chunks(regions.len().div_ceil(count)) {
-            tasks.push(scope.spawn(move || -> io::Result<()> {
-                for &(start, data) in chunk {
-                    write_all(file, start, data)?;
-                }
-                Ok(())
-            }));
-        }
-        let mut result = Ok(());
-        for task in tasks {
-            let r = task
-                .join()
-                .unwrap_or_else(|_| Err(io::Error::other("write worker panicked")));
-            if result.is_ok() {
-                result = r;
-            }
-        }
-        result
-    })
-}
+mod batch;
+use batch::write_regions;
+pub use batch::{Batch, IoPool, suggested_workers};
 
 /// Independent cursor over a read lease, implementing ordinary Rust Read/Seek.
 pub struct Reader<'a, 'f> {
@@ -333,6 +333,7 @@ pub struct Reader<'a, 'f> {
     position: u64,
 }
 impl<'f> ReadLease<'f> {
+    /// Start an independent logical cursor at offset zero.
     pub fn cursor(&self) -> Reader<'_, 'f> {
         Reader {
             lease: self,
@@ -370,6 +371,7 @@ pub struct Writer<'a, 'f> {
     position: u64,
 }
 impl<'f> WriteLease<'f> {
+    /// Start an independent logical cursor at offset zero.
     pub fn cursor(&mut self) -> Writer<'_, 'f> {
         Writer {
             lease: self,
@@ -414,9 +416,11 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
+            static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let p = std::env::temp_dir().join(format!(
-                "fileconcur-{}-{}",
+                "fileconcur-{}-{}-{}",
                 std::process::id(),
+                ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
@@ -654,3 +658,9 @@ pub use path_file::{LockProtocol, PathFile, PathLease};
 pub use snapshot::build_snapshot;
 #[cfg(test)]
 mod upgrade_tests;
+
+mod publish;
+pub use publish::{Durability, PublishOptions, StagedFile, crc32};
+
+#[cfg(feature = "async")]
+mod asynchronous;
