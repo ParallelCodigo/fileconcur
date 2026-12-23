@@ -13,7 +13,8 @@ use std::{
 /// Choose a worker count for a batch, bounded by logical parallelism, batch
 /// length, and 64 workers. A small batch uses the calling thread.
 pub fn suggested_workers(regions: usize, bytes: usize) -> usize {
-    let cpus = thread::available_parallelism().map_or(1, usize::from);
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cpus = *CPUS.get_or_init(|| thread::available_parallelism().map_or(1, usize::from));
     cpus.min(regions)
         .min(bytes.div_ceil(64 * 1024))
         .clamp(1, 64)
@@ -291,7 +292,18 @@ impl IoPool {
         }
         // Transfer one chunk per worker, not a channel round-trip for every
         // small I/O. Moving a Vec transfers ownership of its backing allocation.
-        let workers = self.threads.len().min(file.workers.unwrap_or(64));
+        let bytes = batch
+            .iter()
+            .map(|(_, b)| b.len())
+            .fold(0, usize::saturating_add);
+        // Approximate per-request seek/setup cost so small scattered requests
+        // can still use several workers without dispatching one job per region.
+        let work = bytes.saturating_add(batch.len().saturating_mul(4096));
+        let workers = self
+            .threads
+            .len()
+            .min(file.workers.unwrap_or(64))
+            .min(suggested_workers(batch.len(), work));
         let chunk_size = batch.len().div_ceil(workers);
         let chunks = batch.len().div_ceil(chunk_size);
         let (done, results) = mpsc::channel();

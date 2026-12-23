@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 — Bounded background I/O
+
+- Bounded shared async workers with queue backpressure, cancellation of queued work and cooperative lock-wait cancellation.
+- Reuse unlocked sidecar descriptors with a per-handle cap, share path allocations and adapt batching to request size.
+- Added percentile latency measurements for deterministic small I/O.
+
 ## 0.6.1 — Comparison harness
 
 - Synchronize the standalone benchmark lockfile with the local crate so locked comparison builds work after the version bump.

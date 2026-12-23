@@ -18,3 +18,7 @@ For PowerShell, set `$env:FILECONCUR_FULL = "1"` before the second command and r
 - The separate comparison crate reads 64 bytes from a 1 MiB file with 1, 4 and 16 threads. The fs2 and fs4 cases open and lock a fresh sidecar handle for each read. The parking_lot case coordinates only within the process. The memmap2 case copies from preloaded anonymous mapped RAM, a memory-only reference. It does not benchmark an unsafe live file mapping.
 
 The comparison crate has its own dependency lockfile and is excluded from the published library. Use multiple runs and report the CPU, filesystem, cache state, file sizes and spread alongside the median. These tests include scheduling and synchronization overhead and do not measure sustained physical disk bandwidth, power-loss survival or tail latency.
+
+## Latency
+
+Run `cargo bench --locked --bench latency` for 64 warm-up operations followed by 4,096 measured requests per mode. The harness reports nearest-rank p50, p95 and p99 in nanoseconds. Timings include lease acquisition and release without a storage flush. These are single-caller measurements. Use the workload matrix to evaluate contention separately.

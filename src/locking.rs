@@ -1,7 +1,6 @@
 //! Shared acquisition policy. One budget covers the gate and every stripe.
 use crate::invalid;
 use std::{
-    cell::RefCell,
     fs::{File, OpenOptions, TryLockError},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -123,11 +122,14 @@ pub struct LockStats {
     pub timeouts: usize,
     /// Writers waiting on this path within this process.
     pub waiting_writers: usize,
+    /// Lock acquisitions that reused an unlocked sidecar descriptor.
+    pub reused_handles: usize,
 }
 
 #[derive(Default, Debug)]
 struct Counts {
     acquired: AtomicUsize,
+    reused: AtomicUsize,
     contended: AtomicUsize,
     retries: AtomicUsize,
     timeouts: AtomicUsize,
@@ -137,6 +139,9 @@ struct Counts {
 pub(crate) struct Policy {
     counts: Arc<Counts>,
     waiting: Arc<AtomicUsize>,
+    idle: Cache,
+    #[cfg(feature = "async")]
+    pub(crate) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) backoff: Backoff,
     pub(crate) timeout: Option<Duration>,
     pub(crate) prefer_writers: bool,
@@ -172,6 +177,7 @@ impl Policy {
         let c = &self.counts;
         LockStats {
             acquired: c.acquired.load(Relaxed),
+            reused_handles: c.reused.load(Relaxed),
             contended: c.contended.load(Relaxed),
             retries: c.retries.load(Relaxed),
             timeouts: c.timeouts.load(Relaxed),
@@ -198,36 +204,62 @@ impl Policy {
 
 /// A distinct open file description per lock. Unlock explicitly to avoid transient
 /// inherited descriptors prolonging flock during concurrent subprocess creation.
-type Holdings = Arc<Mutex<Vec<(PathBuf, bool)>>>;
-thread_local! { static HELD:RefCell<Holdings>=RefCell::new(Default::default()); }
+type Holdings = Arc<Mutex<Vec<(Arc<Path>, bool)>>>;
+thread_local! {static HELD:Holdings=Default::default();}
 fn conflicts(path: &Path, write: bool) -> bool {
-    HELD.with(|list| {
-        list.borrow()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    HELD.with(|held| {
+        held.lock()
+            .unwrap()
             .iter()
-            .any(|(key, w)| key == path && (*w || write))
+            .any(|(key, w)| key.as_ref() == path && (*w || write))
     })
 }
-pub(crate) struct Guard(File, Holdings, PathBuf, bool);
+
+#[derive(Debug)]
+struct Entry {
+    name: Arc<Path>,
+    file: File,
+}
+type Cache = Arc<Mutex<Vec<Entry>>>;
+pub(crate) struct Guard {
+    entry: Option<Entry>,
+    held: Holdings,
+    write: bool,
+    cache: Cache,
+}
 impl Guard {
-    fn track(file: File, path: &Path, exclusive: bool) -> Self {
-        let list = HELD.with(|held| held.borrow().clone());
-        list.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((path.into(), exclusive));
-        Self(file, list, path.into(), exclusive)
+    fn track(entry: Entry, write: bool, cache: Cache) -> Self {
+        let held = HELD.with(Arc::clone);
+        held.lock().unwrap().push((entry.name.clone(), write));
+        Self {
+            entry: Some(entry),
+            write,
+            held,
+            cache,
+        }
     }
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
-        let mut held = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        let unlocked = entry.file.unlock().is_ok();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = held
             .iter()
-            .position(|(key, w)| key == &self.2 && *w == self.3)
+            .position(|(key, write)| Arc::ptr_eq(key, &entry.name) && *write == self.write)
         {
             held.swap_remove(i);
+        }
+        drop(held);
+        // Every live lease owns a distinct open file description. Discard a
+        // descriptor if unlocking failed or the per-handle cache is full.
+        if unlocked {
+            let mut idle = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < 16 {
+                idle.push(entry)
+            }
         }
     }
 }
@@ -260,7 +292,33 @@ impl Attempt<'_> {
         self.policy.counts.timeouts.fetch_add(1, Relaxed);
         FileError::LockTimeout(d).into_io()
     }
+    fn cancellable(&self) -> bool {
+        #[cfg(feature = "async")]
+        {
+            self.policy.cancel.is_some()
+        }
+        #[cfg(not(feature = "async"))]
+        {
+            false
+        }
+    }
+    fn check_cancel(&self) -> io::Result<()> {
+        #[cfg(feature = "async")]
+        if self
+            .policy
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "operation cancelled while waiting",
+            ));
+        }
+        Ok(())
+    }
     fn pause(&mut self) -> io::Result<()> {
+        self.check_cancel()?;
         self.contention();
         let delay = match self.wait {
             Wait::Try => return Err(ErrorKind::WouldBlock.into()),
@@ -289,32 +347,53 @@ impl Attempt<'_> {
         Ok(())
     }
     pub(crate) fn lock(&mut self, path: &Path, exclusive: bool) -> io::Result<Guard> {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        self.check_cancel()?;
+        let cached = {
+            let mut idle = self.policy.idle.lock().unwrap();
+            idle.iter()
+                .rposition(|e| e.name.as_ref() == path)
+                .map(|i| idle.swap_remove(i))
+        };
+        let entry = if let Some(e) = cached {
+            self.policy.counts.reused.fetch_add(1, Relaxed);
+            e
+        } else {
+            Entry {
+                name: Arc::from(path),
+                file: OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)?,
+            }
+        };
+        let f = &entry.file;
         loop {
+            self.check_cancel()?;
             let attempt = if exclusive {
                 f.try_lock()
             } else {
                 f.try_lock_shared()
             };
             match attempt {
-                Ok(()) => return Ok(Guard::track(f, path, exclusive)),
+                Ok(()) => return Ok(Guard::track(entry, exclusive, self.policy.idle.clone())),
                 Err(TryLockError::Error(e)) => return Err(e),
                 Err(TryLockError::WouldBlock) if matches!(self.wait, Wait::Default) => {
                     if conflicts(path, exclusive) {
                         return Err(FileError::NestedLease.into_io());
                     }
                     self.contention();
+                    if self.cancellable() {
+                        self.pause()?;
+                        continue;
+                    }
                     if exclusive {
                         f.lock()?
                     } else {
                         f.lock_shared()?
                     }
-                    return Ok(Guard::track(f, path, exclusive));
+                    return Ok(Guard::track(entry, exclusive, self.policy.idle.clone()));
                 }
                 Err(TryLockError::WouldBlock) => self.pause()?,
             }

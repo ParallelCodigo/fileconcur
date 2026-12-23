@@ -672,3 +672,109 @@ fn many_timeout_releases_earlier_leases() -> io::Result<()> {
     drop(f.try_write()?);
     Ok(())
 }
+
+#[test]
+fn cache_never_duplicates_live_locks() -> io::Result<()> {
+    let t = Temp::new();
+    let f = SharedFile::open(t.path())?;
+    let g = SharedFile::open_existing(t.path())?;
+    for _ in 0..8 {
+        let r1 = f.read()?;
+        let r2 = f.read()?;
+        drop(r1);
+        assert_eq!(error(g.try_write()).kind(), ErrorKind::WouldBlock);
+        drop(r2);
+        drop(g.try_write()?);
+    }
+    assert!(f.stats().reused_handles >= 12);
+    Ok(())
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn queued_job_cancellation_backpressure_and_worker_reuse() -> io::Result<()> {
+    use std::{
+        future::Future,
+        sync::mpsc,
+        task::{Context, Poll, Waker},
+    };
+    let t = Temp::new();
+    let file = t.file();
+    fs::write(t.path(), b"base")?;
+    let pool = fileconcur::AsyncPool::new(1, 1)?;
+    let (tx, rx) = mpsc::channel();
+    let (start, started) = mpsc::channel();
+    let mut first = Box::pin(pool.run(&file, move |_| {
+        start.send(thread::current().id()).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(())
+    }));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let id = started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut canceled = Box::pin(pool.run(&file, |f| f.write()?.write_all_at(0, b"oops")));
+    assert!(canceled.as_mut().poll(&mut cx).is_pending());
+    let mut full = Box::pin(pool.run(&file, |_| Ok(())));
+    assert!(
+        matches!(full.as_mut().poll(&mut cx),Poll::Ready(Err(e)) if e.kind()==ErrorKind::WouldBlock)
+    );
+    drop(canceled);
+    tx.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < until);
+        let mut next = Box::pin(pool.run(&file, |_| Ok(thread::current().id())));
+        match next.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(e)) if e.kind() == ErrorKind::WouldBlock => thread::yield_now(),
+            Poll::Ready(r) => {
+                assert_eq!(r?, id);
+                break;
+            }
+            Poll::Pending => {
+                loop {
+                    assert!(Instant::now() < until);
+                    if let Poll::Ready(r) = next.as_mut().poll(&mut cx) {
+                        assert_eq!(r?, id);
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                break;
+            }
+        }
+    }
+    assert_eq!(fs::read(t.path())?, b"base");
+    Ok(())
+}
+#[cfg(feature = "async")]
+#[test]
+fn cancelled_wait_does_not_write_after_unlock() -> io::Result<()> {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    let t = Temp::new();
+    let f = t.file();
+    let mut w = f.create_or_write()?;
+    w.append(b"base")?;
+    let mut future = Box::pin(f.write_async(0, b"oops".to_vec()));
+    assert!(
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    let start = Instant::now();
+    while f.stats().contended == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::yield_now()
+    }
+    drop(future);
+    while f.stats().waiting_writers > 0 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::yield_now()
+    }
+    drop(w);
+    assert_eq!(fs::read(t.path())?, b"base");
+    Ok(())
+}

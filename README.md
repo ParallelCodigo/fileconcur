@@ -4,11 +4,11 @@ Coordinate concurrent access to local files from Rust threads and processes. Use
 
 Rust 1.89+ · Unix and Windows · MIT · no library dependencies · unsafe code forbidden
 
-[API docs](https://docs.rs/fileconcur/0.6.1/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
+[API docs](https://docs.rs/fileconcur/0.7.0/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
 
 ```toml
 [dependencies]
-fileconcur = "0.6"
+fileconcur = "0.7"
 ```
 
 ## Choose a handle
@@ -124,6 +124,8 @@ Use `FileError::get(&error)` for structured details. **`PublishedButUnsynced` me
 
 Atomic visibility depends on filesystem replacement support. Power-loss durability depends on the OS, storage and sync policy. A replacement creates a new file identity. Unix access mode bits are copied without set-ID bits. Ownership, custom ACLs, extended attributes, links and alternate streams may change. Use a directory with appropriate access controls.
 
+Up to 16 unlocked coordination handles are kept per open handle and shared across clones. An in-use descriptor is never returned to another lease. Keep sidecars stable even when a lease is idle.
+
 ## Batches and buffering
 
 `read_batch` and `write_batch` use a single lease and automatically select up to 64 workers based on logical CPUs, region count, total bytes and the configured cap. Lease-level `read_disjoint` and `write_disjoint` accept an explicit worker count. Regions must be preallocated and nonoverlapping. Validation precedes I/O. An I/O error can leave part of an in-place write applied.
@@ -148,10 +150,10 @@ A `SharedFile` lease also exposes independent `cursor()` objects implementing `R
 ## Optional async API
 
 ```toml
-fileconcur = { version = "0.6", features = ["async"] }
+fileconcur = { version = "0.7", features = ["async"] }
 ```
 
-`PathFile::read_async`, `write_async`, `atomic_update_async` and `run_async` move blocking work onto a background thread per operation. They work with standard Rust futures. Limit concurrency and set lock timeouts. Dropping a future after its first poll does not cancel a started write.
+`PathFile::read_async`, `write_async`, `atomic_update_async` and `run_async` run on a shared pool of 2–8 workers. Use `AsyncPool::new(workers, capacity)` for isolation. Submission to a full queue returns `WouldBlock`. Dropping the future skips queued jobs and requests cancellation at lock waits. A callback or write already underway may still commit. Never block a worker waiting for a job in the same pool.
 
 ## Operating limits
 

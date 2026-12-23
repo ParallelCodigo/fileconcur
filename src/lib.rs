@@ -6,7 +6,7 @@
 //!   [`PathFile::atomic_update`] and [`PathFile::publish_snapshot`].
 //! * [`FileOptions`] selects timeouts, worker caps, writer preference and stripe layout.
 //! * [`IoPool`] reuses workers for repeated batches. The optional `async` feature
-//!   runs complete operations on background threads.
+//!   runs complete operations on a bounded worker pool.
 //!
 //! All users must share a canonical path, [`LockProtocol`] and stripe layout in a
 //! trusted local directory. Keep sidecars in place. Never nest or upgrade leases.
@@ -702,3 +702,5 @@ pub use publish::{Durability, PublishOptions, StagedFile, crc32};
 
 #[cfg(feature = "async")]
 mod asynchronous;
+#[cfg(feature = "async")]
+pub use asynchronous::AsyncPool;
