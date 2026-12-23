@@ -183,7 +183,7 @@ impl PathFile {
     /// path lock. Returns true if one was removed. Safe to repeat.
     /// Never promotes uncommitted data or removes the published generation.
     pub fn recover(&self) -> io::Result<bool> {
-        self.with_exclusive_path(|p| clean(p, false))
+        self.with_lock(|p| clean(p, false))
     }
 
     /// Copy an existing file, apply edits, sync and publish with one rename.
@@ -248,7 +248,7 @@ impl PathFile {
         copy: bool,
         edit: impl FnOnce(&mut StagedFile<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
-        self.with_exclusive_path(|p| {
+        self.with_lock(|p| {
             #[cfg(windows)]
             if options.durability == Durability::FileAndDirectory {
                 return Err(io::Error::new(
@@ -306,12 +306,14 @@ impl PathFile {
                 file.sync_all()?
             }
             drop(file);
-            finish_rename(&pending.0, p, || {
-                #[cfg(unix)]
-                if let Some(dir) = directory {
-                    dir.sync_all()?
-                }
-                Ok(())
+            self.replacing(p, |p| {
+                finish_rename(&pending.0, p, || {
+                    #[cfg(unix)]
+                    if let Some(dir) = directory {
+                        dir.sync_all()?
+                    }
+                    Ok(())
+                })
             })?;
             Ok(result)
         })

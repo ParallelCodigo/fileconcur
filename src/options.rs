@@ -110,6 +110,8 @@ impl FileOptions {
         }
         let mut f = PathFile::new(path, protocol)?;
         f.policy = self.policy()?;
+        let key = f.path().to_path_buf();
+        f.policy.bind(&key);
         f.layout = self.layout.clone().unwrap_or_default();
         f.workers = self.workers;
         f.read_only = self.read_only;

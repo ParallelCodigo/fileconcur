@@ -1,6 +1,6 @@
 //! Replacement-aware path leases and opt-in striped range coordination.
 use crate::{
-    FileError, LockStats, checked_end, invalid,
+    LockStats, checked_end, coordination, invalid,
     locking::{Attempt, Guard, Policy, Wait},
     options::{Layout, MAX_STRIPES},
     read_exact, write_all, write_regions,
@@ -63,7 +63,11 @@ pub(crate) fn reserved(path: &Path) -> bool {
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
-    p.ends_with(".fileconcur-lock")
+    p.ends_with(".fileconcur-domain")
+        || p.ends_with(".fileconcur-protocol")
+        || p.ends_with(".fileconcur-generation")
+        || p.ends_with(".fc-init")
+        || p.ends_with(".fileconcur-lock")
         || p.ends_with(".injekt-lock")
         || p.contains(".fileconcur-range-lock")
         || p.ends_with(".fileconcur-stage")
@@ -91,11 +95,13 @@ impl PathFile {
         if reserved(&path) {
             return Err(invalid("reserved coordination path"));
         }
+        let mut policy = Policy::default();
+        policy.bind(&path);
         Ok(Self {
             path,
             protocol,
             read_only: false,
-            policy: Policy::default(),
+            policy,
             layout: Layout::default(),
             workers: None,
             layout_checked: Arc::new(OnceLock::new()),
@@ -120,35 +126,12 @@ impl PathFile {
         self.policy.stats()
     }
 
-    // The descriptor is immutable once initialized. Take a shared lock first so
-    // concurrent readers in separate processes need not serialize initialization checks.
-    fn check_layout(&self, attempt: &mut Attempt<'_>, gate: &Path) -> io::Result<()> {
-        if self.layout_checked.get().is_some() {
-            return Ok(());
+    fn register(&self, attempt: &mut Attempt<'_>) -> io::Result<()> {
+        if self.layout_checked.get().is_none() {
+            let _guard = coordination::domain(&self.path, attempt)?;
+            coordination::register(&self.path, self.protocol, &self.layout)?;
+            let _ = self.layout_checked.set(());
         }
-        let marker = sibling(gate, ".layout");
-        let expected = format!(
-            "fileconcur-v1 {} {}\n",
-            self.layout.stripes, self.layout.block
-        );
-        let mut guard = attempt.lock(&marker, false)?;
-        if guard.0.metadata()?.len() == 0 {
-            drop(guard);
-            guard = attempt.lock(&marker, true)?;
-            if guard.0.metadata()?.len() == 0 {
-                write_all(&guard.0, 0, expected.as_bytes())?;
-                guard.0.sync_all()?;
-            }
-        }
-        let mut bytes = [0; 64];
-        if guard.0.metadata()?.len() != expected.len() as u64 {
-            return Err(FileError::LayoutMismatch.into_io());
-        }
-        read_exact(&guard.0, 0, &mut bytes[..expected.len()])?;
-        if &bytes[..expected.len()] != expected.as_bytes() {
-            return Err(FileError::LayoutMismatch.into_io());
-        }
-        let _ = self.layout_checked.set(());
         Ok(())
     }
     fn locks(&self, exclusive: bool, wait: Wait, ranges: &[Range<u64>]) -> io::Result<Vec<Guard>> {
@@ -159,38 +142,36 @@ impl PathFile {
         if exclusive && self.read_only {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        let mut attempt = self.policy.start(wait, exclusive && whole);
-        if !exclusive {
-            attempt.admit_reader()?
-        }
+        let mut attempt = self.policy.start(wait, exclusive);
         let gate = self.lock_path();
+        if !exclusive {
+            attempt.admit_reader(&gate)?
+        }
+        self.register(&mut attempt)?;
         let mut locks = vec![attempt.lock(&gate, exclusive && whole)?];
-        if self.protocol == LockProtocol::Striped {
-            self.check_layout(&mut attempt, &gate)?;
-            if !exclusive || !whole {
-                let mut used = [false; MAX_STRIPES];
-                let n = self.layout.stripes;
-                if whole {
-                    used[..n].fill(true)
+        if self.protocol == LockProtocol::Striped && (!exclusive || !whole) {
+            let mut used = [false; MAX_STRIPES];
+            let n = self.layout.stripes;
+            if whole {
+                used[..n].fill(true)
+            }
+            for r in ranges {
+                let first = r.start / self.layout.block;
+                let last = (r.end - 1) / self.layout.block;
+                if last - first >= n as u64 - 1 {
+                    used[..n].fill(true);
+                    break;
                 }
-                for r in ranges {
-                    let first = r.start / self.layout.block;
-                    let last = (r.end - 1) / self.layout.block;
-                    if last - first >= n as u64 - 1 {
-                        used[..n].fill(true);
-                        break;
-                    }
-                    for i in first..=last {
-                        used[(i % n as u64) as usize] = true
-                    }
+                for i in first..=last {
+                    used[(i % n as u64) as usize] = true
                 }
-                // A global stripe order precludes cycles. Deduplicate collisions,
-                // even across ranges, and never release a partially acquired set to callers.
-                locks.reserve(used[..n].iter().filter(|&&v| v).count());
-                for (id, &needed) in used[..n].iter().enumerate() {
-                    if needed {
-                        locks.push(attempt.lock(&sibling(&gate, &format!(".{id:02}")), exclusive)?);
-                    }
+            }
+            // A global stripe order precludes cycles. Deduplicate collisions,
+            // even across ranges, and never release a partially acquired set to callers.
+            locks.reserve(used[..n].iter().filter(|&&v| v).count());
+            for (id, &needed) in used[..n].iter().enumerate() {
+                if needed {
+                    locks.push(attempt.lock(&sibling(&gate, &format!(".{id:02}")), exclusive)?);
                 }
             }
         }
@@ -204,6 +185,12 @@ impl PathFile {
         ranges: Vec<Range<u64>>,
         create: bool,
     ) -> io::Result<PathLease> {
+        if exclusive && self.read_only {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if !create && self.layout_checked.get().is_none() {
+            crate::fs_existing(&self.path)?;
+        }
         let locks = self.locks(exclusive, wait, &ranges)?;
         let file = OpenOptions::new()
             .read(true)
@@ -317,6 +304,22 @@ impl PathFile {
     /// Hold the whole-file exclusive coordination lock without opening data.
     /// Never acquire another lease in this callback.
     pub fn with_exclusive_path<T>(&self, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+        self.with_lock(|p| self.replacing(p, f))
+    }
+    pub(crate) fn replacing<T>(
+        &self,
+        p: &Path,
+        f: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.protocol != LockProtocol::Native {
+            return f(p);
+        }
+        let mut a = self.policy.start(Wait::Default, false);
+        let _init = coordination::domain(p, &mut a)?;
+        coordination::invalidate(p)?;
+        f(p)
+    }
+    pub(crate) fn with_lock<T>(&self, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
         let _locks = self.locks(true, Wait::Default, &[])?;
         f(&self.path)
     }
@@ -324,13 +327,22 @@ impl PathFile {
     /// Leases are returned in argument order. Duplicate paths are rejected.
     /// All callers must use this ordering and hold no prior leases.
     pub fn write_many(files: &[&Self]) -> io::Result<Vec<PathLease>> {
-        Self::many(files, true)
+        Self::many(files, true, None)
     }
     /// Acquire whole read leases in canonical order and return them in argument order.
     pub fn read_many(files: &[&Self]) -> io::Result<Vec<PathLease>> {
-        Self::many(files, false)
+        Self::many(files, false, None)
     }
-    fn many(files: &[&Self], write: bool) -> io::Result<Vec<PathLease>> {
+    /// Acquire exclusive leases with one shared contention budget.
+    pub fn write_many_timeout(files: &[&Self], budget: Duration) -> io::Result<Vec<PathLease>> {
+        Self::many(files, true, Some(budget))
+    }
+    /// Acquire shared leases with one shared contention budget.
+    pub fn read_many_timeout(files: &[&Self], budget: Duration) -> io::Result<Vec<PathLease>> {
+        Self::many(files, false, Some(budget))
+    }
+    fn many(files: &[&Self], write: bool, budget: Option<Duration>) -> io::Result<Vec<PathLease>> {
+        let start = std::time::Instant::now();
         let mut order: Vec<_> = files.iter().enumerate().collect();
         order.sort_unstable_by(|a, b| a.1.path.cmp(&b.1.path));
         if order.windows(2).any(|p| p[0].1.path == p[1].1.path) {
@@ -338,7 +350,10 @@ impl PathFile {
         }
         let mut leases = Vec::with_capacity(files.len());
         for (i, f) in order {
-            leases.push((i, if write { f.write()? } else { f.read()? }))
+            let wait = budget.map_or(Wait::Default, |d| {
+                Wait::Timed(d.saturating_sub(start.elapsed()))
+            });
+            leases.push((i, f.lease(write, wait, Vec::new(), false)?));
         }
         leases.sort_unstable_by_key(|x| x.0);
         Ok(leases.into_iter().map(|x| x.1).collect())

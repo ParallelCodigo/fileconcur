@@ -586,3 +586,89 @@ fn pool_handles_uneven_chunks_and_repeated_use() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn stale_native_handles_fail_after_replacement() -> io::Result<()> {
+    let t = Temp::new();
+    let stable = SharedFile::open(t.path())?;
+    stable.write_all_at(0, b"old")?;
+    t.file()
+        .atomic_update(|copy| copy.write_all_at(0, b"new"))?;
+    for e in [error(stable.write_all_at(0, b"bad")), error(stable.read())] {
+        assert!(matches!(FileError::get(&e), Some(FileError::StaleHandle)));
+    }
+    assert_eq!(fs::read(t.path())?, b"new");
+    SharedFile::open_existing(t.path())?.append(b"!")?;
+    assert_eq!(fs::read(t.path())?, b"new!");
+    Ok(())
+}
+#[test]
+fn missing_reads_leave_no_registration() -> io::Result<()> {
+    let t = Temp::new();
+    let f = PathFile::read_only(t.path(), LockProtocol::Striped)?;
+    assert_eq!(error(f.read()).kind(), ErrorKind::NotFound);
+    assert_eq!(fs::read_dir(&t.0)?.count(), 0);
+    drop(
+        FileOptions::new()
+            .block_size(4096)
+            .stripes(8)
+            .open(t.path())?
+            .create_or_write()?,
+    );
+    Ok(())
+}
+#[test]
+fn conflict_process() -> io::Result<()> {
+    if let Some(p) = std::env::var_os("FC_PROTOCOL_TEST") {
+        for mode in [LockProtocol::Striped, LockProtocol::Injekt] {
+            let e = error(PathFile::new(&p, mode)?.try_write());
+            assert!(matches!(
+                FileError::get(&e),
+                Some(FileError::ProtocolMismatch)
+            ));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn mismatched_clients_are_rejected_across_processes() -> io::Result<()> {
+    let t = Temp::new();
+    let f = t.file();
+    let _w = f.create_or_write()?;
+    let out = Command::new(std::env::current_exe()?)
+        .args(["--exact", "conflict_process"])
+        .env("FC_PROTOCOL_TEST", t.path())
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    Ok(())
+}
+#[test]
+fn conflicting_unbounded_lease_fails_instead_of_waiting() -> io::Result<()> {
+    let t = Temp::new();
+    let f = t.file();
+    let _w = f.create_or_write()?;
+    let e = error(t.file().read());
+    assert!(matches!(FileError::get(&e), Some(FileError::NestedLease)));
+    assert_eq!(error(f.try_read()).kind(), ErrorKind::WouldBlock);
+    Ok(())
+}
+#[test]
+fn many_timeout_releases_earlier_leases() -> io::Result<()> {
+    let t = Temp::new();
+    let f = t.file();
+    let g = PathFile::new(t.0.join("second"), LockProtocol::Native)?;
+    drop(f.create_or_write()?);
+    let _w = g.create_or_write()?;
+    let d = Duration::from_millis(10);
+    assert_eq!(
+        error(PathFile::write_many_timeout(&[&g, &f], d)).kind(),
+        ErrorKind::TimedOut
+    );
+    drop(f.try_write()?);
+    assert_eq!(
+        error(PathFile::read_many_timeout(&[&g, &f], d)).kind(),
+        ErrorKind::TimedOut
+    );
+    drop(f.try_write()?);
+    Ok(())
+}

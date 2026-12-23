@@ -4,11 +4,11 @@ Coordinate concurrent access to local files from Rust threads and processes. Use
 
 Rust 1.89+ · Unix and Windows · MIT · no library dependencies · unsafe code forbidden
 
-[API docs](https://docs.rs/fileconcur/0.5.0/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
+[API docs](https://docs.rs/fileconcur/0.6.0/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
 
 ```toml
 [dependencies]
-fileconcur = "0.5"
+fileconcur = "0.6"
 ```
 
 ## Choose a handle
@@ -44,9 +44,9 @@ fn main() -> io::Result<()> {
 
 Use `read` and `write` for blocking leases. A busy `try_read` or `try_write` returns `WouldBlock`. Timed calls return `TimedOut` after the lock wait budget expires. Zero duration permits one nonblocking attempt per lock. Deadlines apply to contention and cannot interrupt operating system I/O. Timed retries use exponential backoff. Set the initial and maximum delays with `Backoff::new`.
 
-`FileOptions::prefer_writers(true)` asks readers on the same handle and its clones to wait behind queued whole-file writers. Other opens and processes follow OS scheduling. This reduces writer starvation without guaranteeing fairness. `stats()` reports local acquisitions, contended requests, retry sleeps, timeouts and waiting whole writers.
+`FileOptions::prefer_writers(true)` asks readers on the same canonical path within this process to wait behind queued whole-file writers. Other processes follow OS scheduling. This reduces writer starvation without guaranteeing fairness. `stats()` reports local acquisitions, contended requests, retry sleeps, timeouts and waiting whole writers.
 
-A lease releases its locks on drop. Never upgrade a read lease in place or nest leases. Drop the first lease and revalidate data. For multiple existing files use `PathFile::read_many` or `PathFile::write_many`. They acquire in canonical order, reject duplicate paths, and return leases in argument order. Each file has its own wait budget. Changes across files are not transactional.
+A lease releases its locks on drop. Never upgrade a read lease in place or nest leases. Drop the first lease and revalidate data. For multiple existing files use `PathFile::read_many` or `PathFile::write_many`. They acquire in canonical order, reject duplicate paths, and return leases in argument order. Each file has its own wait budget unless you use `read_many_timeout` or `write_many_timeout`, which share one budget. Changes across files are not transactional.
 
 ## Coordinate byte ranges
 
@@ -83,7 +83,9 @@ Range sets accept nonempty, in-bounds, half-open intervals. Overlaps and adjacen
 
 ### Upgrading from 0.2
 
-The 0.2 public API and default stripe mapping remain available. Version 0.5 records the stripe layout in a persistent `.layout` sidecar and rejects incompatible 0.5 clients at first use. Older clients do not check that marker. Upgrade every participant before using custom stripes. To change a registered layout, quiesce all participants and migrate data to a fresh path with the desired layout. Different protocols use different lock files and cannot detect each other.
+The 0.2 public API and default stripe mapping remain available. Version 0.5 records the stripe layout in a persistent `.layout` sidecar and rejects incompatible 0.5 clients at first use. Older clients do not check that marker. Upgrade every participant before using custom stripes. To change a registered layout, quiesce all participants and migrate data to a fresh path with the desired layout. From 0.6, new clients share a persistent protocol registration. Older clients still bypass it. Quiesce all old writers and check which protocol they used before upgrading. A missing read creates no registration. Never delete the domain, generation, protocol or stripe records. Blocking conflicting leases on the acquiring thread return `NestedLease`. Detection is best effort for leases moved to other threads. Timed and nonblocking operations retain their existing error behavior.
+
+A cooperating native replacement advances the generation before publication. A prior `SharedFile` then returns `StaleHandle` and must be reopened. Explicit `with_exclusive_path` callbacks and failed rename attempts can also conservatively invalidate stable handles. Use `PathFile` for replaceable paths. Noncooperating replacement remains unsupported.
 
 ## Publish changes atomically
 
@@ -146,7 +148,7 @@ A `SharedFile` lease also exposes independent `cursor()` objects implementing `R
 ## Optional async API
 
 ```toml
-fileconcur = { version = "0.5", features = ["async"] }
+fileconcur = { version = "0.6", features = ["async"] }
 ```
 
 `PathFile::read_async`, `write_async`, `atomic_update_async` and `run_async` move blocking work onto a background thread per operation. They work with standard Rust futures. Limit concurrency and set lock timeouts. Dropping a future after its first poll does not cancel a started write.

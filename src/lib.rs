@@ -40,6 +40,7 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 
+mod coordination;
 mod locking;
 mod options;
 pub use locking::{Backoff, FileError, LockStats};
@@ -47,6 +48,12 @@ use locking::{Guard, Policy, Wait};
 pub use options::FileOptions;
 
 const SUFFIX: &str = ".fileconcur-lock";
+fn fs_existing(p: &Path) -> io::Result<()> {
+    if !std::fs::metadata(p)?.is_file() {
+        return Err(invalid("regular files only"));
+    }
+    Ok(())
+}
 fn invalid(s: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, s)
 }
@@ -119,6 +126,7 @@ struct Inner {
     file: File,
     path: PathBuf,
     lock_path: PathBuf,
+    generation: u64,
     policy: Policy,
     workers: Option<usize>,
 }
@@ -139,13 +147,21 @@ impl SharedFile {
     fn open_impl(
         path: &Path,
         create: bool,
-        policy: Policy,
+        mut policy: Policy,
         workers: Option<usize>,
     ) -> io::Result<Self> {
         let path = path_file::canonical(path)?;
         if path_file::reserved(&path) {
             return Err(invalid("reserved coordination path"));
         }
+        if !create {
+            fs_existing(&path)?;
+        }
+        policy.bind(&path);
+        let mut init = policy.start(Wait::Default, false);
+        let _domain = coordination::domain(&path, &mut init)?;
+        coordination::register(&path, LockProtocol::Native, &options::Layout::default())?;
+        let generation = coordination::generation(&path)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -155,6 +171,7 @@ impl SharedFile {
         if !file.metadata()?.is_file() {
             return Err(invalid("regular files only"));
         }
+        drop(init);
         let path = path.canonicalize()?;
         if path_file::reserved(&path) {
             return Err(invalid("reserved coordination path"));
@@ -166,6 +183,7 @@ impl SharedFile {
             file,
             path,
             lock_path,
+            generation,
             policy,
             workers,
         })))
@@ -177,9 +195,29 @@ impl SharedFile {
     fn lock(&self, write: bool, wait: Wait) -> io::Result<Guard> {
         let mut attempt = self.0.policy.start(wait, write);
         if !write {
-            attempt.admit_reader()?;
+            attempt.admit_reader(&self.0.lock_path)?;
         }
         let guard = attempt.lock(&self.0.lock_path, write)?;
+        if self.0.generation != coordination::generation(&self.0.path)? {
+            return Err(FileError::StaleHandle.into_io());
+        }
+        let now = std::fs::metadata(&self.0.path)?;
+        let original = self.0.file.metadata()?;
+        #[cfg(unix)]
+        let changed = {
+            use std::os::unix::fs::MetadataExt;
+            (now.dev(), now.ino()) != (original.dev(), original.ino())
+        };
+        #[cfg(windows)]
+        let changed = {
+            use std::os::windows::fs::MetadataExt;
+            now.creation_time() != original.creation_time()
+                || now.len() != original.len()
+                || now.last_write_time() != original.last_write_time()
+        };
+        if changed {
+            return Err(FileError::StaleHandle.into_io());
+        }
         attempt.finish();
         Ok(guard)
     }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 — Coordinated leases
+
+- Detect stale stable handles on replacement and reject conflicting protocol registrations among upgraded clients.
+- A missing read no longer reserves a stripe layout. Registration uses serialized same-directory record installation.
+- Added a shared timeout budget for multi-file operations, path-wide local writer preference, and detection of blocking same-thread conflicts.
+
 ## 0.5.0 — 2026-12-23
 
 This release combines the concurrency, performance and publication work planned after 0.2.0.

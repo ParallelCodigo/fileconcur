@@ -1,11 +1,12 @@
 //! Shared acquisition policy. One budget covers the gate and every stripe.
 use crate::invalid;
 use std::{
+    cell::RefCell,
     fs::{File, OpenOptions, TryLockError},
     io::{self, ErrorKind},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -15,6 +16,12 @@ use std::{
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum FileError {
+    /// A different protocol has already claimed the canonical pathname.
+    ProtocolMismatch,
+    /// A stable data handle was invalidated by a replacement.
+    StaleHandle,
+    /// Waiting without a deadline would conflict with this thread's own lease.
+    NestedLease,
     /// The lock budget expired. No partial lease was returned.
     LockTimeout(Duration),
     /// Another participant already registered a different stripe layout.
@@ -38,7 +45,8 @@ impl FileError {
     pub(crate) fn into_io(self) -> io::Error {
         let kind = match self {
             Self::LockTimeout(_) => ErrorKind::TimedOut,
-            Self::LayoutMismatch => ErrorKind::InvalidInput,
+            Self::LayoutMismatch | Self::ProtocolMismatch => ErrorKind::InvalidInput,
+            Self::NestedLease | Self::StaleHandle => ErrorKind::Other,
             Self::ChecksumMismatch { .. } => ErrorKind::InvalidData,
             Self::PublishedButUnsynced(_) => ErrorKind::Other,
         };
@@ -49,6 +57,15 @@ impl std::fmt::Display for FileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LockTimeout(d) => write!(f, "lock wait exceeded {d:?}"),
+            Self::ProtocolMismatch => {
+                f.write_str("different lock protocol registered for this path")
+            }
+            Self::StaleHandle => {
+                f.write_str("stale file handle: drop and reopen after replacement")
+            }
+            Self::NestedLease => {
+                f.write_str("conflicting nested lease: release the earlier lease first")
+            }
             Self::LayoutMismatch => f.write_str("incompatible or corrupt stripe layout"),
             Self::ChecksumMismatch { expected, actual } => {
                 write!(f, "expected CRC-32 {expected:08x}, found {actual:08x}")
@@ -104,7 +121,7 @@ pub struct LockStats {
     pub retries: usize,
     /// Requests that exhausted their time budget.
     pub timeouts: usize,
-    /// Whole-file writers currently trying to acquire locks.
+    /// Writers waiting on this path within this process.
     pub waiting_writers: usize,
 }
 
@@ -114,12 +131,12 @@ struct Counts {
     contended: AtomicUsize,
     retries: AtomicUsize,
     timeouts: AtomicUsize,
-    writers: AtomicUsize,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Policy {
     counts: Arc<Counts>,
+    waiting: Arc<AtomicUsize>,
     pub(crate) backoff: Backoff,
     pub(crate) timeout: Option<Duration>,
     pub(crate) prefer_writers: bool,
@@ -133,6 +150,24 @@ pub(crate) enum Wait {
 }
 
 impl Policy {
+    // Independent opens opt into the same in-process writer queue. Weak
+    // references ensure one-off paths don't retain their queue forever.
+    pub(crate) fn bind(&mut self, path: &Path) {
+        use std::collections::HashMap;
+        static QUEUES: OnceLock<Mutex<HashMap<PathBuf, Weak<AtomicUsize>>>> = OnceLock::new();
+        let mut q = QUEUES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = q.get(path).and_then(Weak::upgrade) {
+            self.waiting = v;
+            return;
+        }
+        if q.len() >= 128 {
+            q.retain(|_, v| v.strong_count() != 0)
+        }
+        q.insert(path.to_owned(), Arc::downgrade(&self.waiting));
+    }
     pub(crate) fn stats(&self) -> LockStats {
         let c = &self.counts;
         LockStats {
@@ -140,12 +175,12 @@ impl Policy {
             contended: c.contended.load(Relaxed),
             retries: c.retries.load(Relaxed),
             timeouts: c.timeouts.load(Relaxed),
-            waiting_writers: c.writers.load(Relaxed),
+            waiting_writers: self.waiting.load(Relaxed),
         }
     }
     pub(crate) fn start(&self, wait: Wait, writer: bool) -> Attempt<'_> {
         if writer {
-            self.counts.writers.fetch_add(1, Relaxed);
+            self.waiting.fetch_add(1, Relaxed);
         }
         Attempt {
             policy: self,
@@ -163,10 +198,37 @@ impl Policy {
 
 /// A distinct open file description per lock. Unlock explicitly to avoid transient
 /// inherited descriptors prolonging flock during concurrent subprocess creation.
-pub(crate) struct Guard(pub(crate) File);
+type Holdings = Arc<Mutex<Vec<(PathBuf, bool)>>>;
+thread_local! { static HELD:RefCell<Holdings>=RefCell::new(Default::default()); }
+fn conflicts(path: &Path, write: bool) -> bool {
+    HELD.with(|list| {
+        list.borrow()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(key, w)| key == path && (*w || write))
+    })
+}
+pub(crate) struct Guard(File, Holdings, PathBuf, bool);
+impl Guard {
+    fn track(file: File, path: &Path, exclusive: bool) -> Self {
+        let list = HELD.with(|held| held.borrow().clone());
+        list.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((path.into(), exclusive));
+        Self(file, list, path.into(), exclusive)
+    }
+}
 impl Drop for Guard {
     fn drop(&mut self) {
         let _ = self.0.unlock();
+        let mut held = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = held
+            .iter()
+            .position(|(key, w)| key == &self.2 && *w == self.3)
+        {
+            held.swap_remove(i);
+        }
     }
 }
 pub(crate) struct Attempt<'a> {
@@ -180,7 +242,7 @@ pub(crate) struct Attempt<'a> {
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if self.writer {
-            self.policy.counts.writers.fetch_sub(1, Relaxed);
+            self.policy.waiting.fetch_sub(1, Relaxed);
         }
     }
 }
@@ -217,10 +279,11 @@ impl Attempt<'_> {
         }
         Ok(())
     }
-    // Only whole writers announce intent. A range writer may legitimately run
-    // concurrently with a reader of other stripes, so never gate on stripe locks.
-    pub(crate) fn admit_reader(&mut self) -> io::Result<()> {
-        while self.policy.prefer_writers && self.policy.counts.writers.load(Relaxed) > 0 {
+    pub(crate) fn admit_reader(&mut self, gate: &Path) -> io::Result<()> {
+        while self.policy.prefer_writers && self.policy.waiting.load(Relaxed) > 0 {
+            if matches!(self.wait, Wait::Default) && conflicts(gate, true) {
+                return Err(FileError::NestedLease.into_io());
+            }
             self.pause()?;
         }
         Ok(())
@@ -239,16 +302,19 @@ impl Attempt<'_> {
                 f.try_lock_shared()
             };
             match attempt {
-                Ok(()) => return Ok(Guard(f)),
+                Ok(()) => return Ok(Guard::track(f, path, exclusive)),
                 Err(TryLockError::Error(e)) => return Err(e),
                 Err(TryLockError::WouldBlock) if matches!(self.wait, Wait::Default) => {
+                    if conflicts(path, exclusive) {
+                        return Err(FileError::NestedLease.into_io());
+                    }
                     self.contention();
                     if exclusive {
                         f.lock()?
                     } else {
                         f.lock_shared()?
                     }
-                    return Ok(Guard(f));
+                    return Ok(Guard::track(f, path, exclusive));
                 }
                 Err(TryLockError::WouldBlock) => self.pause()?,
             }
