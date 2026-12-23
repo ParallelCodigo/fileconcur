@@ -4,11 +4,13 @@ Coordinate concurrent access to local files from Rust threads and processes. Use
 
 Rust 1.89+ · Unix and Windows · MIT · no library dependencies · unsafe code forbidden
 
-[API docs](https://docs.rs/fileconcur/0.9.0/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
+[API source](src/lib.rs) · [Qualification](QUALIFICATION.md) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
+
+For the GitHub candidate, pin the tag below. Use `cargo doc --all-features --no-deps --open` in a checkout to read the matching API documentation.
 
 ```toml
 [dependencies]
-fileconcur = "0.9"
+fileconcur = { git = "https://github.com/ParallelCodigo/fileconcur", tag = "v1.0.0-rc.1" }
 ```
 
 See the [migration guide](MIGRATION.md) for breaking changes to path lease types and publication options. [Configuration example](examples/config.rs) demonstrates an atomic update and a verified reader.
@@ -85,7 +87,7 @@ Range sets accept nonempty, in-bounds, half-open intervals. Overlaps and adjacen
 
 ### Upgrading from 0.2
 
-The 0.2 public API and default stripe mapping remain available. Version 0.5 records the stripe layout in a persistent `.layout` sidecar and rejects incompatible 0.5 clients at first use. Older clients do not check that marker. Upgrade every participant before using custom stripes. To change a registered layout, quiesce all participants and migrate data to a fresh path with the desired layout. From 0.6, new clients share a persistent protocol registration. Older clients still bypass it. Quiesce all old writers and check which protocol they used before upgrading. A missing read creates no registration. Never delete the domain, generation, protocol or stripe records. Blocking conflicting leases on the acquiring thread return `NestedLease`. Detection is best effort for leases moved to other threads. Timed and nonblocking operations retain their existing error behavior.
+The default stripe mapping is unchanged. Path lease types changed in 0.9, as explained in the [migration guide](MIGRATION.md). Version 0.5 records the stripe layout in a persistent `.layout` sidecar and rejects incompatible 0.5 clients at first use. Older clients do not check that marker. Upgrade every participant before using custom stripes. To change a registered layout, quiesce all participants and migrate data to a fresh path with the desired layout. From 0.6, new clients share a persistent protocol registration. Older clients still bypass it. Quiesce all old writers and check which protocol they used before upgrading. A missing read creates no registration. Never delete the domain, generation, protocol or stripe records. Blocking conflicting leases on the acquiring thread return `NestedLease`. Detection is best effort for leases moved to other threads. Timed and nonblocking operations retain their existing error behavior.
 
 A cooperating native replacement advances the generation before publication. A prior `SharedFile` then returns `StaleHandle` and must be reopened. Explicit `with_exclusive_path` callbacks and failed rename attempts can also conservatively invalidate stable handles. Use `PathFile` for replaceable paths. Noncooperating replacement remains unsupported.
 
@@ -155,7 +157,7 @@ A `SharedFile` lease also exposes independent `cursor()` objects implementing `R
 ## Optional async API
 
 ```toml
-fileconcur = { version = "0.9", features = ["async"] }
+fileconcur = { git = "https://github.com/ParallelCodigo/fileconcur", tag = "v1.0.0-rc.1", features = ["async"] }
 ```
 
 `PathFile::read_async`, `write_async`, `atomic_update_async` and `run_async` run on a shared pool of 2–8 workers. Use `AsyncPool::new(workers, capacity)` for isolation. Submission to a full queue returns `WouldBlock`. Dropping the future skips queued jobs and requests cancellation at lock waits. A callback or write already underway may still commit. Never block a worker waiting for a job in the same pool.

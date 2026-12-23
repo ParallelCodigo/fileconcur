@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0 — Release qualification
+
+- Freeze the typed 0.9 public API and check compatibility on each pull request.
+- Add model-based range and batch tests, a separate coverage-guided fuzz target, thread and process contention checks, sparse-file boundaries, randomized I/O, publication interruption tests and an active-time soak.
+- See [qualification](QUALIFICATION.md) for release criteria and commands. A release candidate remains under test until the stable tag exists.
+
 ## 0.9.0 — API stabilization
 
 - Replaced the untyped public path lease with PathReadLease, PathWriteLease, RangeReadLease and RangeWriteLease. Invalid operation classes are compile errors.

@@ -146,7 +146,7 @@ impl PathFile {
         if exclusive && self.read_only {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        let mut attempt = self.policy.start(wait, exclusive);
+        let mut attempt = self.policy.start(wait, exclusive && whole);
         let gate = self.lock_path();
         if !exclusive {
             attempt.admit_reader(&gate)?

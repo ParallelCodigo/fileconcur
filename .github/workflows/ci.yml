@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        os: [ubuntu-latest, windows-latest, macos-15]
         rust: [stable]
         include:
           - os: ubuntu-latest
@@ -30,6 +30,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --all-features
       - run: cargo run --locked --example config
+      - run: cargo run --locked --release --example qualify -- quick
       - run: cargo clippy --locked --all-features --all-targets -- -D warnings
       - run: cargo doc --locked --no-deps --all-features
         env:
@@ -38,6 +39,7 @@ jobs:
         run: |
           cargo fmt --check
           cargo fmt --check --manifest-path comparisons/Cargo.toml
+          cargo fmt --check --manifest-path fuzz/Cargo.toml
           cargo check --locked --manifest-path comparisons/Cargo.toml
           cargo package --locked --offline
 
@@ -59,3 +61,30 @@ jobs:
           baseline-rev: ${{ steps.base.outputs.revision }}
           release-type: minor
           features: async
+
+  qualification:
+    name: Contention, file limits and interrupted publications
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: cargo run --locked --release --example qualify -- full
+      - run: cargo bench --locked --bench latency
+
+  fuzz:
+    name: Range fuzzing
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install --locked cargo-fuzz --version 0.13.2
+      - run: cargo +nightly fetch --locked --manifest-path fuzz/Cargo.toml
+      - run: cargo +nightly fuzz run ranges -- -runs=100000 -max_len=34 -timeout=20 -seed=12345
+        env:
+          TMPDIR: ${{ runner.temp }}
+      - run: git diff --exit-code -- fuzz/Cargo.lock

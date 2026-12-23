@@ -76,7 +76,7 @@ impl FileOptions {
         self.backoff = b;
         self
     }
-    /// Ask new readers to wait behind queued whole writers on this handle and its clones.
+    /// Ask new readers to wait behind queued whole writers on this path in this process.
     /// This is local admission control, not a fairness guarantee across processes.
     pub fn prefer_writers(mut self, enable: bool) -> Self {
         self.prefer_writers = enable;
