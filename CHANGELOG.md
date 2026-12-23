@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 — Comparison harness
+
+- Synchronize the standalone benchmark lockfile with the local crate so locked comparison builds work after the version bump.
+
 ## 0.6.0 — Coordinated leases
 
 - Detect stale stable handles on replacement and reject conflicting protocol registrations among upgraded clients.

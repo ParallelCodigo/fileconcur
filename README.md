@@ -4,7 +4,7 @@ Coordinate concurrent access to local files from Rust threads and processes. Use
 
 Rust 1.89+ · Unix and Windows · MIT · no library dependencies · unsafe code forbidden
 
-[API docs](https://docs.rs/fileconcur/0.6.0/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
+[API docs](https://docs.rs/fileconcur/0.6.1/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
 
 ```toml
 [dependencies]
