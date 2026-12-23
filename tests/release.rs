@@ -778,3 +778,80 @@ fn cancelled_wait_does_not_write_after_unlock() -> io::Result<()> {
     assert_eq!(fs::read(t.path())?, b"base");
     Ok(())
 }
+
+#[test]
+fn truncated_markers_recover_safely() -> io::Result<()> {
+    for bytes in [&b""[..], &b"fileconcur private"[..]] {
+        let t = Temp::new();
+        fs::write(t.path(), b"safe")?;
+        fs::write(t.0.join("data.fileconcur-stage"), bytes)?;
+        let f = t.file();
+        let report = f.recover_detailed()?;
+        assert!(report.repaired_marker && !report.discarded_candidate);
+        assert!(!f.recover_detailed()?.repaired_marker);
+        f.atomic_update(|w| w.append(b"!"))?;
+        assert_eq!(fs::read(t.path())?, b"safe!");
+    }
+    Ok(())
+}
+#[test]
+fn ambiguous_marker_cannot_authorize_deletion() -> io::Result<()> {
+    let t = Temp::new();
+    fs::write(t.0.join("data.fileconcur-stage"), b"")?;
+    let pending = t.0.join("data.fileconcur-stage.tmp");
+    fs::write(&pending, b"keep")?;
+    assert!(t.file().recover().is_err());
+    assert_eq!(fs::read(&pending)?, b"keep");
+    Ok(())
+}
+#[test]
+fn automatic_checksum_and_tamper_detection() -> io::Result<()> {
+    let t = Temp::new();
+    let crc = t
+        .file()
+        .publish_verified(6, &[(3, b"def"), (0, b"abc")], 2)?;
+    assert_eq!(crc, crc32(b"abcdef"));
+    let checked = FileOptions::new().verify_on_read(crc).open(t.path())?;
+    assert_eq!(checked.read()?.len()?, 6);
+    assert_eq!(error(checked.write()).kind(), ErrorKind::PermissionDenied);
+    fs::write(t.path(), b"corrupt")?;
+    assert!(matches!(
+        FileError::get(&error(checked.read())),
+        Some(FileError::ChecksumMismatch { .. })
+    ));
+    Ok(())
+}
+#[test]
+fn batch_reports_retain_rejected_buffers() -> io::Result<()> {
+    let t = Temp::new();
+    let f = t.file();
+    let pool = IoPool::new(2)?;
+    f.create_or_write()?.set_len(3)?;
+    let report = pool.write_batch_report(&f, vec![(0, b"abc".to_vec()), (1, b"x".to_vec())])?;
+    assert!(!report.is_complete());
+    assert_eq!(report.rejected.unwrap().kind(), ErrorKind::InvalidInput);
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|s| matches!(s, fileconcur::RegionOutcome::Skipped))
+    );
+    assert_eq!(report.buffers[0].1, b"abc");
+    let report = pool.write_batch_report(&f, vec![(0, b"abc".to_vec())])?;
+    assert!(report.is_complete());
+    let result = pool.read_batch_report(&f, vec![(1, vec![0; 2]), (0, vec![0; 1])])?;
+    assert!(result.is_complete());
+    assert_eq!(result.buffers[0].1, b"bc");
+    Ok(())
+}
+#[test]
+fn interrupted_setup_and_empty_legacy_layout() -> io::Result<()> {
+    let t = Temp::new();
+    fs::write(t.0.join("data.fileconcur-protocol.fc-init"), b"stri")?;
+    fs::write(t.0.join("data.fileconcur-range-lock.layout"), b"")?;
+    let f = FileOptions::new().block_size(4).stripes(4).open(t.path())?;
+    f.create_or_write()?.set_len(8)?;
+    assert_eq!(f.read_range(0..8)?.len()?, 8);
+    assert!(!t.0.join("data.fileconcur-protocol.fc-init").exists());
+    Ok(())
+}

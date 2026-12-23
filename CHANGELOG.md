@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 — Integrity and recovery
+
+- Install staging markers atomically and repair interrupted legacy initialization only when no candidate could be mistaken for owned data.
+- Added detailed recovery reports, automatic snapshot verification, checked read-only access, and bounded transient I/O retries.
+- Added ordered per-region results with retained buffers for rejected and partially completed pool batches.
+
 ## 0.7.0 — Bounded background I/O
 
 - Bounded shared async workers with queue backpressure, cancellation of queued work and cooperative lock-wait cancellation.

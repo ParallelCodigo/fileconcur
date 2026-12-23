@@ -82,6 +82,7 @@ pub struct PathFile {
     path: PathBuf,
     protocol: LockProtocol,
     pub(crate) read_only: bool,
+    pub(crate) verify: Option<u32>,
     pub(crate) policy: Policy,
     pub(crate) layout: Layout,
     pub(crate) workers: Option<usize>,
@@ -101,6 +102,7 @@ impl PathFile {
             path,
             protocol,
             read_only: false,
+            verify: None,
             policy,
             layout: Layout::default(),
             workers: None,
@@ -192,12 +194,14 @@ impl PathFile {
             crate::fs_existing(&self.path)?;
         }
         let locks = self.locks(exclusive, wait, &ranges)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(exclusive)
-            .create(create)
-            .truncate(false)
-            .open(&self.path)?;
+        let file = self.policy.retry.run(|| {
+            OpenOptions::new()
+                .read(true)
+                .write(exclusive)
+                .create(create)
+                .truncate(false)
+                .open(&self.path)
+        })?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(invalid("regular files only"));
@@ -205,8 +209,18 @@ impl PathFile {
         if ranges.last().is_some_and(|r| r.end > meta.len()) {
             return Err(invalid("range exceeds existing file"));
         }
+        if let Some(expected) = self.verify {
+            if !ranges.is_empty() {
+                return Err(invalid("verification requires a whole-file read"));
+            }
+            let actual = crate::publish::file_crc(&file)?;
+            if actual != expected {
+                return Err(crate::FileError::ChecksumMismatch { expected, actual }.into_io());
+            }
+        }
         Ok(PathLease {
             file,
+            retry: self.policy.retry,
             _locks: locks,
             ranges,
             exclusive,
@@ -362,6 +376,7 @@ impl PathFile {
 /// Owned lease over one current file generation. Data closes before locks.
 pub struct PathLease {
     pub(crate) file: File,
+    pub(crate) retry: crate::RetryPolicy,
     _locks: Vec<Guard>,
     pub(crate) ranges: Vec<Range<u64>>,
     exclusive: bool,
@@ -393,12 +408,12 @@ impl PathLease {
     /// Fill the buffer at an absolute byte offset or return an error on short input.
     pub fn read_exact_at(&self, offset: u64, b: &mut [u8]) -> io::Result<()> {
         self.check(offset, b.len(), false)?;
-        read_exact(&self.file, offset, b)
+        self.retry.run(|| read_exact(&self.file, offset, b))
     }
     /// Write every byte at the supplied absolute offset. I/O errors may leave partial changes.
     pub fn write_all_at(&mut self, offset: u64, b: &[u8]) -> io::Result<()> {
         self.check(offset, b.len(), true)?;
-        write_all(&self.file, offset, b)
+        self.retry.run(|| write_all(&self.file, offset, b))
     }
     fn whole_write(&self) -> io::Result<()> {
         if !self.exclusive {
@@ -424,7 +439,7 @@ impl PathLease {
     /// Request data and metadata synchronization under a whole-file write lock.
     pub fn sync_all(&mut self) -> io::Result<()> {
         self.whole_write()?;
-        self.file.sync_all()
+        self.retry.run(|| self.file.sync_all())
     }
     /// Validate and write preallocated nonoverlapping regions under a whole-file write lease.
     pub fn write_disjoint(&mut self, regions: &[(u64, &[u8])], workers: usize) -> io::Result<()> {

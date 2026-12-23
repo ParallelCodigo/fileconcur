@@ -231,6 +231,70 @@ impl SharedFile {
 
 /// Reusable offset and buffer pairs for [`IoPool`].
 pub type Batch = Vec<(u64, Vec<u8>)>;
+/// An individual operation in a reported batch.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RegionOutcome {
+    /// The complete region was transferred.
+    Complete,
+    /// The operation failed and may have transferred a prefix.
+    Failed(io::Error),
+    /// A previous region in this chunk failed, or preflight rejected the batch.
+    Skipped,
+}
+/// Per-region outcomes in input order. Check the report even when no worker failed.
+#[must_use]
+#[non_exhaustive]
+pub struct BatchReport {
+    /// Original buffers, including any partially filled read buffers.
+    pub buffers: Batch,
+    /// One status per input region.
+    pub outcomes: Vec<RegionOutcome>,
+    /// Lease or validation error before any transfer.
+    pub rejected: Option<io::Error>,
+}
+impl BatchReport {
+    /// True only if all requested transfers completed.
+    pub fn is_complete(&self) -> bool {
+        self.rejected.is_none()
+            && self
+                .outcomes
+                .iter()
+                .all(|s| matches!(s, RegionOutcome::Complete))
+    }
+    fn into_result(self) -> io::Result<Batch> {
+        if let Some(e) = self.rejected {
+            return Err(e);
+        }
+        for status in self.outcomes {
+            if let RegionOutcome::Failed(e) = status {
+                return Err(e);
+            }
+        }
+        Ok(self.buffers)
+    }
+}
+fn process_chunk(
+    chunk: &mut Batch,
+    mut transfer: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> Vec<RegionOutcome> {
+    let mut stop = false;
+    chunk
+        .iter_mut()
+        .map(|(offset, buf)| {
+            if stop {
+                return RegionOutcome::Skipped;
+            }
+            match transfer(*offset, buf) {
+                Ok(()) => RegionOutcome::Complete,
+                Err(e) => {
+                    stop = true;
+                    RegionOutcome::Failed(e)
+                }
+            }
+        })
+        .collect()
+}
 type Job = Box<dyn FnOnce() + Send>;
 
 /// A bounded pool for repeated whole-file batches with owned buffers. The
@@ -273,22 +337,49 @@ impl IoPool {
     }
     /// Fill the supplied buffers at their respective offsets using one lease.
     pub fn read_batch(&self, file: &PathFile, batch: Batch) -> io::Result<Batch> {
-        self.run(file, batch, false)
+        self.read_batch_report(file, batch)?.into_result()
     }
     /// Write the supplied regions in parallel under one exclusive lease.
     /// Failures after validation can leave partial changes.
     pub fn write_batch(&self, file: &PathFile, batch: Batch) -> io::Result<Batch> {
+        self.write_batch_report(file, batch)?.into_result()
+    }
+    /// Keep buffers and individual read outcomes, including on validation errors.
+    /// An outer error indicates pool infrastructure failure.
+    pub fn read_batch_report(&self, file: &PathFile, batch: Batch) -> io::Result<BatchReport> {
+        self.run(file, batch, false)
+    }
+    /// Keep buffers and individual write outcomes. Other chunks may complete
+    /// after one chunk fails. Inspect rejection and outcomes before retrying.
+    pub fn write_batch_report(&self, file: &PathFile, batch: Batch) -> io::Result<BatchReport> {
         self.run(file, batch, true)
     }
-    fn run(&self, file: &PathFile, batch: Batch, write: bool) -> io::Result<Batch> {
-        let lease = Arc::new(if write { file.write()? } else { file.read()? });
-        validate(
-            batch.iter().map(|(a, b)| (*a, b.len())),
-            lease.len()?,
-            false,
-        )?;
+    fn run(&self, file: &PathFile, batch: Batch, write: bool) -> io::Result<BatchReport> {
+        let preflight = (|| {
+            let lease = if write { file.write()? } else { file.read()? };
+            validate(
+                batch.iter().map(|(a, b)| (*a, b.len())),
+                lease.len()?,
+                false,
+            )?;
+            Ok(lease)
+        })();
+        let lease = match preflight {
+            Err(e) => {
+                return Ok(BatchReport {
+                    outcomes: (0..batch.len()).map(|_| RegionOutcome::Skipped).collect(),
+                    buffers: batch,
+                    rejected: Some(e),
+                });
+            }
+            Ok(lease) => Arc::new(lease),
+        };
         if batch.is_empty() {
-            return Ok(batch);
+            return Ok(BatchReport {
+                buffers: batch,
+                outcomes: vec![],
+                rejected: None,
+            });
         }
         // Transfer one chunk per worker, not a channel round-trip for every
         // small I/O. Moving a Vec transfers ownership of its backing allocation.
@@ -319,12 +410,14 @@ impl IoPool {
             let worker = lease.clone();
             let tx = done.clone();
             let job = move || {
-                let result = chunk.iter_mut().try_for_each(|(off, buf)| {
-                    if write {
-                        write_all(&worker.file, *off, buf)
-                    } else {
-                        read_exact(&worker.file, *off, buf)
-                    }
+                let result = process_chunk(&mut chunk, |offset, buf| {
+                    worker.retry.run(|| {
+                        if write {
+                            write_all(&worker.file, offset, buf)
+                        } else {
+                            read_exact(&worker.file, offset, buf)
+                        }
+                    })
                 });
                 drop(worker);
                 let _ = tx.send((index, chunk, result));
@@ -336,10 +429,7 @@ impl IoPool {
         }
         drop(done);
         for (i, chunk, result) in results {
-            output.push((i, chunk));
-            if let Err(e) = result {
-                error.get_or_insert(e);
-            }
+            output.push((i, chunk, result));
         }
         if let Some(e) = error {
             return Err(e);
@@ -349,11 +439,16 @@ impl IoPool {
         }
         output.sort_unstable_by_key(|x| x.0);
         let mut ordered = output.into_iter();
-        let mut output = ordered.next().unwrap().1;
-        for (_, mut chunk) in ordered {
-            output.append(&mut chunk)
+        let (_, mut buffers, mut outcomes) = ordered.next().unwrap();
+        for (_, mut chunk, mut statuses) in ordered {
+            buffers.append(&mut chunk);
+            outcomes.append(&mut statuses)
         }
-        Ok(output)
+        Ok(BatchReport {
+            buffers,
+            outcomes,
+            rejected: None,
+        })
     }
 }
 impl Drop for IoPool {
@@ -362,5 +457,24 @@ impl Drop for IoPool {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn injected_full_disk_keeps_partial_progress() {
+        let mut batch = vec![(0, vec![1]), (1, vec![2]), (2, vec![3])];
+        let report = process_chunk(&mut batch, |off, _| {
+            if off == 1 {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(
+            matches!(&report[..],[RegionOutcome::Complete,RegionOutcome::Failed(e),RegionOutcome::Skipped] if e.kind()==io::ErrorKind::StorageFull)
+        );
     }
 }

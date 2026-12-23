@@ -143,6 +143,7 @@ pub(crate) struct Policy {
     #[cfg(feature = "async")]
     pub(crate) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) backoff: Backoff,
+    pub(crate) retry: crate::RetryPolicy,
     pub(crate) timeout: Option<Duration>,
     pub(crate) prefer_writers: bool,
 }

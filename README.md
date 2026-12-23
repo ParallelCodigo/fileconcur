@@ -4,11 +4,11 @@ Coordinate concurrent access to local files from Rust threads and processes. Use
 
 Rust 1.89+ · Unix and Windows · MIT · no library dependencies · unsafe code forbidden
 
-[API docs](https://docs.rs/fileconcur/0.7.0/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
+[API docs](https://docs.rs/fileconcur/0.8.0/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
 
 ```toml
 [dependencies]
-fileconcur = "0.7"
+fileconcur = "0.8"
 ```
 
 ## Choose a handle
@@ -126,6 +126,12 @@ Atomic visibility depends on filesystem replacement support. Power-loss durabili
 
 Up to 16 unlocked coordination handles are kept per open handle and shared across clones. An in-use descriptor is never returned to another lease. Keep sidecars stable even when a lease is idle.
 
+### Integrity and failure handling
+
+Use `publish_verified` to derive a CRC-32 from the input and verify the entire candidate before rename. Retain the returned value externally. `FileOptions::verify_on_read(crc)` checks a full generation under its shared lease and disables mutation and range-only reads. `recover_detailed` reports repairs and discarded working copies. An incomplete known marker is repairable only without a pending candidate.
+
+`FileOptions::retry(RetryPolicy::new(retries, delay))` retries transient errors for replay-safe exact lease reads, positioned writes, pool transfers, path lease opens and file syncs. It never reruns edit callbacks, appends as a whole, or rename. Full disks and denied access fail immediately. Free space or correct permissions before retrying. For in-place batches, inspect `IoPool::write_batch_report` or `read_batch_report`. A rejected batch transfers nothing. Failed regions may have transferred a prefix. Skipped regions were never attempted, while independent chunks can finish. An outer error means a pool failure.
+
 ## Batches and buffering
 
 `read_batch` and `write_batch` use a single lease and automatically select up to 64 workers based on logical CPUs, region count, total bytes and the configured cap. Lease-level `read_disjoint` and `write_disjoint` accept an explicit worker count. Regions must be preallocated and nonoverlapping. Validation precedes I/O. An I/O error can leave part of an in-place write applied.
@@ -150,7 +156,7 @@ A `SharedFile` lease also exposes independent `cursor()` objects implementing `R
 ## Optional async API
 
 ```toml
-fileconcur = { version = "0.7", features = ["async"] }
+fileconcur = { version = "0.8", features = ["async"] }
 ```
 
 `PathFile::read_async`, `write_async`, `atomic_update_async` and `run_async` run on a shared pool of 2–8 workers. Use `AsyncPool::new(workers, capacity)` for isolation. Submission to a full queue returns `WouldBlock`. Dropping the future skips queued jobs and requests cancellation at lock waits. A callback or write already underway may still commit. Never block a worker waiting for a job in the same pool.

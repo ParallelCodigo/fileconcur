@@ -61,6 +61,9 @@ pub(crate) fn register(p: &Path, protocol: LockProtocol, layout: &Layout) -> io:
     if protocol == LockProtocol::Striped {
         let spec = format!("fileconcur-v1 {} {}\n", layout.stripes, layout.block);
         match record(&marker)? {
+            Some(bytes) if existing.is_none() && bytes.is_empty() => {
+                install(&marker, spec.as_bytes())?
+            }
             Some(bytes) if bytes != spec.as_bytes() => {
                 return Err(FileError::LayoutMismatch.into_io());
             }

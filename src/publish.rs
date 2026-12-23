@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -97,7 +97,7 @@ fn extend(mut state: u32, bytes: &[u8]) -> u32 {
 pub fn crc32(bytes: &[u8]) -> u32 {
     !extend(!0, bytes)
 }
-fn file_crc(file: &File) -> io::Result<u32> {
+pub(crate) fn file_crc(file: &File) -> io::Result<u32> {
     let mut off = 0;
     let len = file.metadata()?.len();
     let mut buf = [0; 32768];
@@ -149,28 +149,44 @@ fn regular(path: &Path) -> io::Result<bool> {
         Err(e) => Err(e),
     }
 }
-fn clean(path: &Path, init: bool) -> io::Result<bool> {
+/// Changes performed under the exclusive publication lock.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecoveryReport {
+    /// An unpublished working copy with a valid ownership marker was removed.
+    pub discarded_candidate: bool,
+    /// An incomplete staging marker was finished without touching user data.
+    pub repaired_marker: bool,
+}
+fn clean(path: &Path, init: bool) -> io::Result<RecoveryReport> {
+    use crate::coordination::{install, record};
     let marker = sibling(path, ".fileconcur-stage");
     let pending = sibling(path, ".fileconcur-stage.tmp");
     let exists = regular(&pending)?;
-    if regular(&marker)? {
-        if fs::metadata(&marker)?.len() != MARKER.len() as u64 || fs::read(&marker)? != MARKER {
-            return Err(invalid("unrecognized staging marker"));
+    let mut report = RecoveryReport::default();
+    match record(&marker)? {
+        Some(bytes) if bytes == MARKER => {}
+        // A partial marker cannot establish ownership of a candidate. Preserve
+        // both files if there is any ambiguity about the working copy.
+        Some(bytes) if !exists && MARKER.starts_with(&bytes) => {
+            install(&marker, MARKER)?;
+            report.repaired_marker = true;
         }
-    } else if exists {
-        return Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            "refusing to remove unowned staging file",
-        ));
-    } else if init {
-        let mut owner = private_new(&marker)?;
-        owner.write_all(MARKER)?;
-        owner.sync_all()?;
+        Some(_) => return Err(invalid("unrecognized or ambiguous staging marker")),
+        None if exists => {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "refusing to remove unowned staging file",
+            ));
+        }
+        None if init => install(&marker, MARKER)?,
+        None => {}
     }
     if exists {
-        fs::remove_file(pending)?
+        fs::remove_file(pending)?;
+        report.discarded_candidate = true
     }
-    Ok(exists)
+    Ok(report)
 }
 
 fn finish_rename(from: &Path, to: &Path, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
@@ -183,6 +199,11 @@ impl PathFile {
     /// path lock. Returns true if one was removed. Safe to repeat.
     /// Never promotes uncommitted data or removes the published generation.
     pub fn recover(&self) -> io::Result<bool> {
+        Ok(self.recover_detailed()?.discarded_candidate)
+    }
+    /// Repair a truncated legacy marker when safe, and report any abandoned copy removed.
+    /// Ambiguous or unknown candidates are preserved and reported as errors.
+    pub fn recover_detailed(&self) -> io::Result<RecoveryReport> {
         self.with_lock(|p| clean(p, false))
     }
 
@@ -223,6 +244,31 @@ impl PathFile {
         workers: usize,
     ) -> io::Result<()> {
         self.publish_snapshot_with(len, regions, workers, PublishOptions::default())
+    }
+    /// Compute CRC-32 from the source regions in offset order. Verify the staged
+    /// bytes against it before publishing. The data format remains unchanged.
+    pub fn publish_verified(
+        &self,
+        len: u64,
+        regions: &[(u64, &[u8])],
+        workers: usize,
+    ) -> io::Result<u32> {
+        let mut sorted = regions.to_vec();
+        sorted.sort_unstable_by_key(|r| r.0);
+        validate(sorted.iter().map(|r| (r.0, r.1.len())), len, true)?;
+        let expected = !sorted
+            .iter()
+            .fold(!0u32, |state, (_, bytes)| extend(state, bytes));
+        self.publish_snapshot_with(
+            len,
+            &sorted,
+            workers,
+            PublishOptions {
+                expected_crc32: Some(expected),
+                ..Default::default()
+            },
+        )?;
+        Ok(expected)
     }
     /// Publish a full snapshot with explicit durability and expected checksum.
     /// Reject incomplete coverage before creating any temporary file.
@@ -303,7 +349,7 @@ impl PathFile {
                 file.set_permissions(perms)?;
             }
             if options.durability != Durability::Buffered {
-                file.sync_all()?
+                self.policy.retry.run(|| file.sync_all())?
             }
             drop(file);
             self.replacing(p, |p| {

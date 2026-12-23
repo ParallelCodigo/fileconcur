@@ -43,9 +43,11 @@ use std::os::windows::fs::FileExt;
 mod coordination;
 mod locking;
 mod options;
+mod retry;
 pub use locking::{Backoff, FileError, LockStats};
 use locking::{Guard, Policy, Wait};
 pub use options::FileOptions;
+pub use retry::RetryPolicy;
 
 const SUFFIX: &str = ".fileconcur-lock";
 fn fs_existing(p: &Path) -> io::Result<()> {
@@ -229,6 +231,7 @@ impl SharedFile {
     pub fn read_timeout(&self, d: Duration) -> io::Result<ReadLease<'_>> {
         Ok(ReadLease {
             file: &self.0.file,
+            retry: self.0.policy.retry,
             _lock: self.lock(false, Wait::Timed(d))?,
         })
     }
@@ -236,6 +239,7 @@ impl SharedFile {
     pub fn write_timeout(&self, d: Duration) -> io::Result<WriteLease<'_>> {
         Ok(WriteLease {
             file: &self.0.file,
+            retry: self.0.policy.retry,
             _lock: self.lock(true, Wait::Timed(d))?,
         })
     }
@@ -243,6 +247,7 @@ impl SharedFile {
     pub fn read(&self) -> io::Result<ReadLease<'_>> {
         Ok(ReadLease {
             file: &self.0.file,
+            retry: self.0.policy.retry,
             _lock: self.lock(false, Wait::Default)?,
         })
     }
@@ -250,6 +255,7 @@ impl SharedFile {
     pub fn write(&self) -> io::Result<WriteLease<'_>> {
         Ok(WriteLease {
             file: &self.0.file,
+            retry: self.0.policy.retry,
             _lock: self.lock(true, Wait::Default)?,
         })
     }
@@ -257,6 +263,7 @@ impl SharedFile {
     pub fn try_read(&self) -> io::Result<ReadLease<'_>> {
         Ok(ReadLease {
             file: &self.0.file,
+            retry: self.0.policy.retry,
             _lock: self.lock(false, Wait::Try)?,
         })
     }
@@ -264,6 +271,7 @@ impl SharedFile {
     pub fn try_write(&self) -> io::Result<WriteLease<'_>> {
         Ok(WriteLease {
             file: &self.0.file,
+            retry: self.0.policy.retry,
             _lock: self.lock(true, Wait::Try)?,
         })
     }
@@ -295,6 +303,7 @@ impl SharedFile {
 /// A shared read lease; dropping it closes the unique sidecar lock handle.
 pub struct ReadLease<'a> {
     file: &'a File,
+    retry: RetryPolicy,
     _lock: Guard,
 }
 impl ReadLease<'_> {
@@ -313,13 +322,14 @@ impl ReadLease<'_> {
     }
     /// Fill the buffer at an absolute byte offset or return an error on short input.
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        read_exact(self.file, offset, buf)
+        self.retry.run(|| read_exact(self.file, offset, buf))
     }
 }
 /// Exclusive lease. Hold it across read-modify-write operations.
 /// A lease is a synchronization boundary, NOT a rollback transaction.
 pub struct WriteLease<'a> {
     file: &'a File,
+    retry: RetryPolicy,
     _lock: Guard,
 }
 impl WriteLease<'_> {
@@ -333,11 +343,11 @@ impl WriteLease<'_> {
     }
     /// Fill the buffer at an absolute byte offset or return an error on short input.
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        read_exact(self.file, offset, buf)
+        self.retry.run(|| read_exact(self.file, offset, buf))
     }
     /// Write every byte at the supplied absolute offset. I/O errors may leave partial changes.
     pub fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        write_all(self.file, offset, buf)
+        self.retry.run(|| write_all(self.file, offset, buf))
     }
     /// Truncate or extend the whole file while holding exclusive access.
     pub fn set_len(&mut self, len: u64) -> io::Result<()> {
@@ -351,7 +361,7 @@ impl WriteLease<'_> {
     }
     /// Request data and metadata synchronization under a whole-file write lock.
     pub fn sync_all(&mut self) -> io::Result<()> {
-        self.file.sync_all()
+        self.retry.run(|| self.file.sync_all())
     }
     /// Write non-overlapping preallocated ranges in parallel, using at most
     /// `workers` worker threads. Validates all ranges before writing.
@@ -363,7 +373,7 @@ impl WriteLease<'_> {
 }
 mod batch;
 use batch::write_regions;
-pub use batch::{Batch, IoPool, suggested_workers};
+pub use batch::{Batch, BatchReport, IoPool, RegionOutcome, suggested_workers};
 
 /// Independent cursor over a read lease, implementing ordinary Rust Read/Seek.
 pub struct Reader<'a, 'f> {
@@ -698,7 +708,7 @@ pub use snapshot::build_snapshot;
 mod upgrade_tests;
 
 mod publish;
-pub use publish::{Durability, PublishOptions, StagedFile, crc32};
+pub use publish::{Durability, PublishOptions, RecoveryReport, StagedFile, crc32};
 
 #[cfg(feature = "async")]
 mod asynchronous;

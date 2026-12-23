@@ -38,6 +38,8 @@ pub struct FileOptions {
     backoff: Backoff,
     prefer_writers: bool,
     read_only: bool,
+    retry: crate::RetryPolicy,
+    verify: Option<u32>,
 }
 impl FileOptions {
     /// Use native locks, automatic worker selection and unlimited waiting.
@@ -85,12 +87,25 @@ impl FileOptions {
         self.read_only = enable;
         self
     }
+    /// Set retries for transient lease data I/O. Callbacks and rename are never replayed.
+    pub fn retry(mut self, retry: crate::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+    /// Verify the complete file against this expected CRC-32 on each new read.
+    /// Selects read-only access. Range-only reads cannot verify an entire file.
+    pub fn verify_on_read(mut self, expected: u32) -> Self {
+        self.verify = Some(expected);
+        self.read_only = true;
+        self
+    }
     fn policy(&self) -> io::Result<Policy> {
         if self.workers.is_some_and(|n| !(1..=64).contains(&n)) {
             return Err(invalid("workers must be in 1..=64"));
         }
         let mut policy = Policy::default();
         policy.timeout = self.timeout;
+        policy.retry = self.retry;
         policy.backoff = self.backoff;
         policy.prefer_writers = self.prefer_writers;
         Ok(policy)
@@ -114,12 +129,14 @@ impl FileOptions {
         f.policy.bind(&key);
         f.layout = self.layout.clone().unwrap_or_default();
         f.workers = self.workers;
-        f.read_only = self.read_only;
+        f.read_only = self.read_only || self.verify.is_some();
+        f.verify = self.verify;
         Ok(f)
     }
     /// Open or create a stable native read/write handle. No replacement or range locks.
     pub fn open_shared(&self, path: impl AsRef<Path>) -> io::Result<SharedFile> {
         if self.read_only
+            || self.verify.is_some()
             || self.layout.is_some()
             || self.protocol.is_some_and(|p| p != LockProtocol::Native)
         {
