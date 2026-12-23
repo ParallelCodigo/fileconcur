@@ -29,6 +29,7 @@ jobs:
       - run: rustup override set ${{ matrix.rust }}
       - run: cargo test --locked
       - run: cargo test --locked --all-features
+      - run: cargo run --locked --example config
       - run: cargo clippy --locked --all-features --all-targets -- -D warnings
       - run: cargo doc --locked --no-deps --all-features
         env:
@@ -39,3 +40,22 @@ jobs:
           cargo fmt --check --manifest-path comparisons/Cargo.toml
           cargo check --locked --manifest-path comparisons/Cargo.toml
           cargo package --locked --offline
+
+  api:
+    name: Public API compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: base
+        run: |
+          revision=$(git tag --list 'v1.*' --sort=-v:refname | grep -E '^v1\.[0-9]+\.[0-9]+$' | head -1 || true)
+          echo "revision=${revision:-v0.9.0}" >> "$GITHUB_OUTPUT"
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
+        with:
+          baseline-rev: ${{ steps.base.outputs.revision }}
+          release-type: minor
+          features: async

@@ -111,6 +111,7 @@ impl Default for Backoff {
 
 /// Snapshot of per-handle counters shared by clones. Independent opens have separate counters.
 #[derive(Default, Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LockStats {
     /// Requests that acquired all their coordination locks.
     pub acquired: usize,

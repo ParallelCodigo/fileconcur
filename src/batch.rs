@@ -356,7 +356,11 @@ impl IoPool {
     }
     fn run(&self, file: &PathFile, batch: Batch, write: bool) -> io::Result<BatchReport> {
         let preflight = (|| {
-            let lease = if write { file.write()? } else { file.read()? };
+            let lease = if write {
+                file.write()?.0
+            } else {
+                file.read()?.0
+            };
             validate(
                 batch.iter().map(|(a, b)| (*a, b.len())),
                 lease.len()?,

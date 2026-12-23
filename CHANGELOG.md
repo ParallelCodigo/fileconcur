@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 — API stabilization
+
+- Replaced the untyped public path lease with PathReadLease, PathWriteLease, RangeReadLease and RangeWriteLease. Invalid operation classes are compile errors.
+- Added forward-compatible option builders and non-exhaustive public configuration enums.
+- Added migration guidance, a real configuration publication example, compile-fail tests and API compatibility checks.
+
 ## 0.8.0 — Integrity and recovery
 
 - Install staging markers atomically and repair interrupted legacy initialization only when no candidate could be mistaken for owned data.

@@ -4,12 +4,14 @@ Coordinate concurrent access to local files from Rust threads and processes. Use
 
 Rust 1.89+ · Unix and Windows · MIT · no library dependencies · unsafe code forbidden
 
-[API docs](https://docs.rs/fileconcur/0.8.0/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
+[API docs](https://docs.rs/fileconcur/0.9.0/fileconcur/) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
 
 ```toml
 [dependencies]
-fileconcur = "0.8"
+fileconcur = "0.9"
 ```
+
+See the [migration guide](MIGRATION.md) for breaking changes to path lease types and publication options. [Configuration example](examples/config.rs) demonstrates an atomic update and a verified reader.
 
 ## Choose a handle
 
@@ -95,10 +97,7 @@ use std::io;
 
 fn main() -> io::Result<()> {
     let file = PathFile::new("state.bin", LockProtocol::Native)?;
-    let options = PublishOptions {
-        expected_crc32: Some(crc32(b"abcd")),
-        ..Default::default()
-    };
+    let options = PublishOptions::new().expected_crc32(crc32(b"abcd"));
     file.publish_snapshot_with(4, &[(2, b"cd"), (0, b"ab")], 2, options)?;
     file.atomic_update(|copy| {
         copy.write_all_at(1, b"BC")?;
@@ -156,7 +155,7 @@ A `SharedFile` lease also exposes independent `cursor()` objects implementing `R
 ## Optional async API
 
 ```toml
-fileconcur = { version = "0.8", features = ["async"] }
+fileconcur = { version = "0.9", features = ["async"] }
 ```
 
 `PathFile::read_async`, `write_async`, `atomic_update_async` and `run_async` run on a shared pool of 2–8 workers. Use `AsyncPool::new(workers, capacity)` for isolation. Submission to a full queue returns `WouldBlock`. Dropping the future skips queued jobs and requests cancellation at lock waits. A callback or write already underway may still commit. Never block a worker waiting for a job in the same pool.

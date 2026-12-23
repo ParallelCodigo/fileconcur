@@ -15,6 +15,7 @@ use std::{
 /// Requested persistence of a successful publication. Filesystem and hardware
 /// guarantees still apply. This policy never weakens cooperative exclusion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Durability {
     /// Publish without issuing a storage flush.
     Buffered,
@@ -27,6 +28,7 @@ pub enum Durability {
 
 /// Optional integrity and persistence checks before replacing a generation.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct PublishOptions {
     /// Sync policy applied to the new generation.
     pub durability: Durability,
@@ -34,6 +36,22 @@ pub struct PublishOptions {
     pub expected_crc32: Option<u32>,
 }
 
+impl PublishOptions {
+    /// Sync the file before rename with no expected checksum.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Select how publication is synchronized.
+    pub fn durability(mut self, mode: Durability) -> Self {
+        self.durability = mode;
+        self
+    }
+    /// Refuse publication if the candidate differs from the expected CRC-32.
+    pub fn expected_crc32(mut self, crc: u32) -> Self {
+        self.expected_crc32 = Some(crc);
+        self
+    }
+}
 /// Borrowed private working copy. No file descriptor escapes the update closure.
 pub struct StagedFile<'a>(&'a File);
 impl StagedFile<'_> {

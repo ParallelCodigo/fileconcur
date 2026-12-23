@@ -154,9 +154,7 @@ fn multi_range_union_rejects_gaps_and_releases_partial_locks() -> io::Result<()>
     w.write_all_at(0, b"12345678")?;
     assert!(w.write_all_at(6, b"bad").is_err());
     assert!(w.read_exact_at(8, &mut [0; 1]).is_err());
-    assert!(w.crc32().is_err());
-    assert!(w.set_len(9).is_err());
-    assert!(w.sync_all().is_err());
+    // Compile-fail doctests cover the unavailable whole-file methods.
     assert!(f.try_write_range(8..12).is_ok());
     drop(w);
     assert!(f.read_ranges(&[]).is_err());
@@ -316,10 +314,7 @@ fn crc_and_verified_publication() -> io::Result<()> {
     let t = Temp::new();
     let file = t.file();
     let data = vec![37; 65539];
-    let opts = PublishOptions {
-        expected_crc32: Some(crc32(&data)),
-        ..Default::default()
-    };
+    let opts = PublishOptions::new().expected_crc32(crc32(&data));
     file.publish_snapshot_with(
         data.len() as u64,
         &[(32768, &data[32768..]), (0, &data[..32768])],
@@ -348,10 +343,7 @@ fn failed_candidates_and_panics_preserve_old_generation() -> io::Result<()> {
     let t = Temp::new();
     let file = t.file();
     file.publish_snapshot(3, &[(0, b"old")], 1)?;
-    let bad = PublishOptions {
-        expected_crc32: Some(crc32(b"old")),
-        ..Default::default()
-    };
+    let bad = PublishOptions::new().expected_crc32(crc32(b"old"));
     let mismatch = file
         .publish_snapshot_with(3, &[(0, b"new")], 1, bad)
         .unwrap_err();
@@ -495,10 +487,7 @@ fn read_only_cannot_recover_or_replace() -> io::Result<()> {
 fn explicit_directory_durability() -> io::Result<()> {
     let t = Temp::new();
     let f = t.file();
-    let opts = PublishOptions {
-        durability: Durability::FileAndDirectory,
-        expected_crc32: None,
-    };
+    let opts = PublishOptions::new().durability(Durability::FileAndDirectory);
     let result = f.publish_snapshot_with(1, &[(0, b"x")], 1, opts);
     #[cfg(windows)]
     {

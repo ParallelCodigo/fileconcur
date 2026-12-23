@@ -702,7 +702,10 @@ mod tests {
 
 mod path_file;
 mod snapshot;
-pub use path_file::{LockProtocol, PathFile, PathLease};
+use path_file::PathLease;
+pub use path_file::{LockProtocol, PathFile};
+mod leases;
+pub use leases::{PathReadLease, PathWriteLease, RangeReadLease, RangeWriteLease};
 pub use snapshot::build_snapshot;
 #[cfg(test)]
 mod upgrade_tests;

@@ -1,6 +1,7 @@
 //! Replacement-aware path leases and opt-in striped range coordination.
 use crate::{
-    LockStats, checked_end, coordination, invalid,
+    LockStats, PathReadLease, PathWriteLease, RangeReadLease, RangeWriteLease, checked_end,
+    coordination, invalid,
     locking::{Attempt, Guard, Policy, Wait},
     options::{Layout, MAX_STRIPES},
     read_exact, write_all, write_regions,
@@ -16,6 +17,7 @@ use std::{
 
 /// The locking protocol must be identical for every cooperating caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LockProtocol {
     /// Compatible with SharedFile 0.1.x (provided data is never replaced while such handles exist).
     Native,
@@ -227,32 +229,39 @@ impl PathFile {
         })
     }
     /// Read the current generation, waiting for writers.
-    pub fn read(&self) -> io::Result<PathLease> {
+    pub fn read(&self) -> io::Result<PathReadLease> {
         self.lease(false, Wait::Default, vec![], false)
+            .map(PathReadLease)
     }
     /// Fail with WouldBlock if the shared lock is busy.
-    pub fn try_read(&self) -> io::Result<PathLease> {
+    pub fn try_read(&self) -> io::Result<PathReadLease> {
         self.lease(false, Wait::Try, vec![], false)
+            .map(PathReadLease)
     }
     /// Acquire exclusive access to an existing generation.
-    pub fn write(&self) -> io::Result<PathLease> {
+    pub fn write(&self) -> io::Result<PathWriteLease> {
         self.lease(true, Wait::Default, vec![], false)
+            .map(PathWriteLease)
     }
     /// Fail with WouldBlock if the exclusive lock is busy.
-    pub fn try_write(&self) -> io::Result<PathLease> {
+    pub fn try_write(&self) -> io::Result<PathWriteLease> {
         self.lease(true, Wait::Try, vec![], false)
+            .map(PathWriteLease)
     }
     /// Bound total lock wait for a whole-file read.
-    pub fn read_timeout(&self, d: Duration) -> io::Result<PathLease> {
+    pub fn read_timeout(&self, d: Duration) -> io::Result<PathReadLease> {
         self.lease(false, Wait::Timed(d), vec![], false)
+            .map(PathReadLease)
     }
     /// Bound total lock wait for a whole-file write.
-    pub fn write_timeout(&self, d: Duration) -> io::Result<PathLease> {
+    pub fn write_timeout(&self, d: Duration) -> io::Result<PathWriteLease> {
         self.lease(true, Wait::Timed(d), vec![], false)
+            .map(PathWriteLease)
     }
     /// Exclusively open or create the file without truncation.
-    pub fn create_or_write(&self) -> io::Result<PathLease> {
+    pub fn create_or_write(&self) -> io::Result<PathWriteLease> {
         self.lease(true, Wait::Default, vec![], true)
+            .map(PathWriteLease)
     }
     fn ranges(
         &self,
@@ -276,44 +285,48 @@ impl PathFile {
         self.lease(exclusive, wait, ranges, false)
     }
     /// Read a nonempty byte range of an existing striped file.
-    pub fn read_range(&self, r: Range<u64>) -> io::Result<PathLease> {
+    pub fn read_range(&self, r: Range<u64>) -> io::Result<RangeReadLease> {
         self.read_ranges(&[r])
     }
     /// Try a shared range without waiting.
-    pub fn try_read_range(&self, r: Range<u64>) -> io::Result<PathLease> {
+    pub fn try_read_range(&self, r: Range<u64>) -> io::Result<RangeReadLease> {
         self.try_read_ranges(&[r])
     }
     /// Write a nonempty byte range of an existing striped file.
-    pub fn write_range(&self, r: Range<u64>) -> io::Result<PathLease> {
+    pub fn write_range(&self, r: Range<u64>) -> io::Result<RangeWriteLease> {
         self.write_ranges(&[r])
     }
     /// Try an exclusive range without waiting.
-    pub fn try_write_range(&self, r: Range<u64>) -> io::Result<PathLease> {
+    pub fn try_write_range(&self, r: Range<u64>) -> io::Result<RangeWriteLease> {
         self.try_write_ranges(&[r])
     }
     /// Read the union of ranges in one ordered acquisition. Gaps stay inaccessible.
-    pub fn read_ranges(&self, r: &[Range<u64>]) -> io::Result<PathLease> {
-        self.ranges(false, Wait::Default, r)
+    pub fn read_ranges(&self, r: &[Range<u64>]) -> io::Result<RangeReadLease> {
+        self.ranges(false, Wait::Default, r).map(RangeReadLease)
     }
     /// Write the union of ranges in one ordered acquisition. Gaps stay inaccessible.
-    pub fn write_ranges(&self, r: &[Range<u64>]) -> io::Result<PathLease> {
-        self.ranges(true, Wait::Default, r)
+    pub fn write_ranges(&self, r: &[Range<u64>]) -> io::Result<RangeWriteLease> {
+        self.ranges(true, Wait::Default, r).map(RangeWriteLease)
     }
     /// Attempt a shared range set without blocking.
-    pub fn try_read_ranges(&self, r: &[Range<u64>]) -> io::Result<PathLease> {
-        self.ranges(false, Wait::Try, r)
+    pub fn try_read_ranges(&self, r: &[Range<u64>]) -> io::Result<RangeReadLease> {
+        self.ranges(false, Wait::Try, r).map(RangeReadLease)
     }
     /// Attempt an exclusive range set without blocking.
-    pub fn try_write_ranges(&self, r: &[Range<u64>]) -> io::Result<PathLease> {
-        self.ranges(true, Wait::Try, r)
+    pub fn try_write_ranges(&self, r: &[Range<u64>]) -> io::Result<RangeWriteLease> {
+        self.ranges(true, Wait::Try, r).map(RangeWriteLease)
     }
     /// Time-bounded shared range acquisition with a single budget.
-    pub fn read_ranges_timeout(&self, r: &[Range<u64>], d: Duration) -> io::Result<PathLease> {
-        self.ranges(false, Wait::Timed(d), r)
+    pub fn read_ranges_timeout(&self, r: &[Range<u64>], d: Duration) -> io::Result<RangeReadLease> {
+        self.ranges(false, Wait::Timed(d), r).map(RangeReadLease)
     }
     /// Time-bounded exclusive range acquisition with a single budget.
-    pub fn write_ranges_timeout(&self, r: &[Range<u64>], d: Duration) -> io::Result<PathLease> {
-        self.ranges(true, Wait::Timed(d), r)
+    pub fn write_ranges_timeout(
+        &self,
+        r: &[Range<u64>],
+        d: Duration,
+    ) -> io::Result<RangeWriteLease> {
+        self.ranges(true, Wait::Timed(d), r).map(RangeWriteLease)
     }
     /// Hold the whole-file exclusive coordination lock without opening data.
     /// Never acquire another lease in this callback.
@@ -340,20 +353,25 @@ impl PathFile {
     /// Acquire whole write leases for multiple existing files in canonical order.
     /// Leases are returned in argument order. Duplicate paths are rejected.
     /// All callers must use this ordering and hold no prior leases.
-    pub fn write_many(files: &[&Self]) -> io::Result<Vec<PathLease>> {
-        Self::many(files, true, None)
+    pub fn write_many(files: &[&Self]) -> io::Result<Vec<PathWriteLease>> {
+        Self::many(files, true, None).map(|leases| leases.into_iter().map(PathWriteLease).collect())
     }
     /// Acquire whole read leases in canonical order and return them in argument order.
-    pub fn read_many(files: &[&Self]) -> io::Result<Vec<PathLease>> {
-        Self::many(files, false, None)
+    pub fn read_many(files: &[&Self]) -> io::Result<Vec<PathReadLease>> {
+        Self::many(files, false, None).map(|leases| leases.into_iter().map(PathReadLease).collect())
     }
     /// Acquire exclusive leases with one shared contention budget.
-    pub fn write_many_timeout(files: &[&Self], budget: Duration) -> io::Result<Vec<PathLease>> {
+    pub fn write_many_timeout(
+        files: &[&Self],
+        budget: Duration,
+    ) -> io::Result<Vec<PathWriteLease>> {
         Self::many(files, true, Some(budget))
+            .map(|leases| leases.into_iter().map(PathWriteLease).collect())
     }
     /// Acquire shared leases with one shared contention budget.
-    pub fn read_many_timeout(files: &[&Self], budget: Duration) -> io::Result<Vec<PathLease>> {
+    pub fn read_many_timeout(files: &[&Self], budget: Duration) -> io::Result<Vec<PathReadLease>> {
         Self::many(files, false, Some(budget))
+            .map(|leases| leases.into_iter().map(PathReadLease).collect())
     }
     fn many(files: &[&Self], write: bool, budget: Option<Duration>) -> io::Result<Vec<PathLease>> {
         let start = std::time::Instant::now();
@@ -374,7 +392,7 @@ impl PathFile {
     }
 }
 /// Owned lease over one current file generation. Data closes before locks.
-pub struct PathLease {
+pub(crate) struct PathLease {
     pub(crate) file: File,
     pub(crate) retry: crate::RetryPolicy,
     _locks: Vec<Guard>,
