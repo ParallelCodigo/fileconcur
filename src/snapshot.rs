@@ -1,5 +1,8 @@
 //! Construction of a private, unpublished snapshot.
-use crate::{checked_end, invalid, write_regions};
+use crate::{
+    batch::{validate, write_validated},
+    invalid,
+};
 use std::{
     fs::{self, OpenOptions},
     io,
@@ -21,29 +24,7 @@ pub fn build_snapshot(
     if workers == 0 {
         return Err(invalid("workers must be positive"));
     }
-    let mut spans = Vec::with_capacity(regions.len());
-    for &(start, b) in regions {
-        let end = checked_end(start, b.len())?;
-        if end > len {
-            return Err(invalid("snapshot range exceeds length"));
-        }
-        if !b.is_empty() {
-            spans.push((start, end));
-        }
-    }
-    spans.sort_unstable();
-    let mut end = 0;
-    for (a, b) in spans {
-        if a != end {
-            return Err(invalid(
-                "snapshot requires complete non-overlapping coverage",
-            ));
-        }
-        end = b;
-    }
-    if end != len {
-        return Err(invalid("incomplete snapshot coverage"));
-    }
+    validate(regions.iter().map(|(o, b)| (*o, b.len())), len, true)?;
     let path = path.as_ref();
     let file = OpenOptions::new()
         .read(true)
@@ -52,7 +33,7 @@ pub fn build_snapshot(
         .open(path)?;
     let result = (|| {
         file.set_len(len)?;
-        write_regions(&file, regions, workers)?;
+        write_validated(&file, regions, workers)?;
         file.sync_all()
     })();
     drop(file);

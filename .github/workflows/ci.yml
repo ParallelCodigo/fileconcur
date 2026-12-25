@@ -1,0 +1,90 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust ${{ matrix.rust }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+        rust: [stable]
+        include:
+          - os: ubuntu-latest
+            rust: 1.89.0
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy,rustfmt
+      - run: rustup override set ${{ matrix.rust }}
+      - run: cargo test --locked
+      - run: cargo test --locked --all-features
+      - run: cargo run --locked --example config
+      - run: cargo run --locked --release --example qualify -- quick
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo doc --locked --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: |
+          cargo fmt --check
+          cargo fmt --check --manifest-path comparisons/Cargo.toml
+          cargo fmt --check --manifest-path fuzz/Cargo.toml
+          cargo check --locked --manifest-path comparisons/Cargo.toml
+          cargo package --locked --offline
+
+  api:
+    name: Public API compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: base
+        run: |
+          revision=$(git tag --list 'v1.*' --sort=-v:refname | grep -E '^v1\.[0-9]+\.[0-9]+$' | head -1 || true)
+          echo "revision=${revision:-v0.9.0}" >> "$GITHUB_OUTPUT"
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
+        with:
+          baseline-rev: ${{ steps.base.outputs.revision }}
+          release-type: minor
+          features: async
+
+  qualification:
+    name: Contention, file limits and interrupted publications
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: cargo run --locked --release --example qualify -- full
+      - run: cargo bench --locked --bench latency
+
+  fuzz:
+    name: Range fuzzing
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install --locked cargo-fuzz --version 0.13.2
+      - run: cargo +nightly fetch --locked --manifest-path fuzz/Cargo.toml
+      - run: cargo +nightly fuzz run ranges -- -runs=100000 -max_len=34 -timeout=20 -seed=12345
+        env:
+          TMPDIR: ${{ runner.temp }}
+      - run: git diff --exit-code -- fuzz/Cargo.lock

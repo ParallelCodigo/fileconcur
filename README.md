@@ -1,111 +1,179 @@
 # fileconcur
 
-A dependency-free Rust library for cooperative concurrent access to ordinary local files. Requires Rust 1.89 or newer. Supports Windows and Unix APIs; this initial build has been tested on Windows.
+Coordinate concurrent access to local files from Rust threads and processes. Use positioned I/O to avoid a shared seek cursor, lock several ranges together, or publish a replacement generation under a path lock.
 
-## What it solves
+Rust 1.89+ · Unix and Windows · MIT · no library dependencies · unsafe code forbidden
 
-Clone a `SharedFile` to share one open data handle across threads. Explicit-offset operations and logical cursors avoid races on the operating system's shared seek position. Multiple readers can proceed simultaneously, conflicting writers wait for exclusive access, and a write lease can dispatch disjoint writes to a bounded set of worker threads. Separately opened instances and cooperating processes synchronize through an OS-locked sidecar file.
+[API source](src/lib.rs) · [Qualification](QUALIFICATION.md) · [Changelog](CHANGELOG.md) · [Benchmarks](BENCHMARKS.md)
 
-This is not a mechanism for bypassing operating-system permissions or third-party exclusive handles.
+For the GitHub candidate, pin the tag below. Use `cargo doc --all-features --no-deps --open` in a checkout to read the matching API documentation.
 
-## Example
+```toml
+[dependencies]
+fileconcur = { git = "https://github.com/ParallelCodigo/fileconcur", tag = "v1.0.0-rc.1" }
+```
 
-```rust
+See the [migration guide](MIGRATION.md) for breaking changes to path lease types and publication options. [Configuration example](examples/config.rs) demonstrates an atomic update and a verified reader.
+
+## Choose a handle
+
+| Handle | Best fit | Lifetime |
+| --- | --- | --- |
+| `SharedFile` | Stable local files, append logs, independent buffered cursors | Clones share an open data descriptor |
+| `PathFile` | Replaceable files, snapshots, read-only data, byte ranges | Each lease opens the current generation after locking |
+| `IoPool` | Frequent batches of owned buffers | Reuses a bounded group of threads with a `PathFile` |
+
+Every participant must cooperate. Use the same canonical path, protocol and stripe layout in a trusted local directory. Never keep a `SharedFile` open across replacement. Never delete or rename lock files while any participant is active.
+
+## Hold a lease across an operation
+
+```rust,no_run
 use fileconcur::SharedFile;
+use std::{io, time::Duration};
 
-fn main() -> std::io::Result<()> {
-    let f = SharedFile::open("example.bin")?;
-    {
-        let mut w = f.write()?;
-        w.set_len(8)?;
-        w.write_disjoint(&[(0, b"ABCD"), (4, b"EFGH")], 2)?;
-        w.sync_all()?;
-    }
-
-    let a = f.clone();
-    let b = f.clone();
-    std::thread::scope(|s| -> std::io::Result<()> {
-        let left = s.spawn(move || {
-            let mut buf = [0; 4];
-            a.read_exact_at(0, &mut buf)?;
-            Ok::<_, std::io::Error>(buf)
-        });
-        let right = s.spawn(move || {
-            let mut buf = [0; 4];
-            b.read_exact_at(4, &mut buf)?;
-            Ok::<_, std::io::Error>(buf)
-        });
-        assert_eq!(&left.join().unwrap()?, b"ABCD");
-        assert_eq!(&right.join().unwrap()?, b"EFGH");
-        Ok(())
-    })
+fn main() -> io::Result<()> {
+    let file = SharedFile::open("events.bin")?;
+    let start = {
+        let mut writer = file.write_timeout(Duration::from_secs(2))?;
+        let start = writer.append(b"ready")?;
+        writer.sync_all()?;
+        start
+    };
+    let mut bytes = [0; 5];
+    file.read()?.read_exact_at(start, &mut bytes)?;
+    assert_eq!(&bytes, b"ready");
+    Ok(())
 }
 ```
 
-Use `read()` or `write()` to hold a lease across multiple operations; `try_read()` and `try_write()` return `WouldBlock` on contention. The lease exposes `cursor()` implementing standard Read/Seek (and Write for exclusive leases). `append()` calculates EOF and writes under one exclusive lease. Call `sync_all()` explicitly when durability is required; cursor `flush()` is a no-op because this library has no user-space buffering.
+Use `read` and `write` for blocking leases. A busy `try_read` or `try_write` returns `WouldBlock`. Timed calls return `TimedOut` after the lock wait budget expires. Zero duration permits one nonblocking attempt per lock. Deadlines apply to contention and cannot interrupt operating system I/O. Timed retries use exponential backoff. Set the initial and maximum delays with `Backoff::new`.
 
-## Guarantees and limits
+`FileOptions::prefer_writers(true)` asks readers on the same canonical path within this process to wait behind queued whole-file writers. Other processes follow OS scheduling. This reduces writer starvation without guaranteeing fairness. `stats()` reports local acquisitions, contended requests, retry sleeps, timeouts and waiting whole writers.
 
-- Every cooperating caller must use this protocol and the same canonical file path. Separate independent opens are supported, but hard-link aliases, path replacement, renames, and sidecar deletion while in use are not. Keep the data and its persistent `.fileconcur-lock` sidecar in a trusted writable local directory. Do not mix with other locking protocols, including Injekt2's existing lock protocol.
-- A read lease is shared; a write lease is exclusive across cooperating threads and processes. The OS chooses lock scheduling; starvation freedom is not guaranteed. Never acquire a second lease for the same file while holding an exclusive lease; do not attempt to upgrade a read lease in place. Drop it first and revalidate data after acquiring the write lease.
-- Disjoint batches require preallocated ranges and reject overlap, overflow and out-of-bounds ranges before writing. All cooperating readers wait until the batch's exclusive lease ends. Worker concurrency is bounded by the requested count and a maximum of 64; the OS or disk may serialize physical I/O.
-- In-place writes and batches do not provide crash atomicity, rollback, journaling, or recovery. An I/O failure can leave a partial write. `sync_all` requests OS durability, not transactional semantics.
-- OS-enforced share-mode denial, permissions, noncooperating programs, network filesystem semantics, and hostile directory modifications are outside this library's guarantees. The current API requires read/write access even for readers.
-- There are no external dependencies or unsafe blocks. This is a synchronous API; use a blocking worker for async runtimes or GUI threads.
+A lease releases its locks on drop. Never upgrade a read lease in place or nest leases. Drop the first lease and revalidate data. For multiple existing files use `PathFile::read_many` or `PathFile::write_many`. They acquire in canonical order, reject duplicate paths, and return leases in argument order. Each file has its own wait budget unless you use `read_many_timeout` or `write_many_timeout`, which share one budget. Changes across files are not transactional.
+
+## Coordinate byte ranges
+
+```rust,no_run
+use fileconcur::FileOptions;
+use std::{io, time::Duration};
+
+fn main() -> io::Result<()> {
+    let file = FileOptions::new()
+        .stripes(128).block_size(4096)
+        .workers(8).timeout(Duration::from_secs(3))
+        .open("blocks.bin")?;
+    file.create_or_write()?.set_len(8192)?;
+    {
+        let mut w = file.write_ranges(&[4096..4100, 0..4])?;
+        w.write_all_at(0, b"head")?;
+        w.write_all_at(4096, b"tail")?;
+    }
+    file.write()?.sync_all()
+}
+```
+
+`FileOptions::open` resolves the path. The first lease checks the stripe layout and opens data. To create missing data, call `create_or_write`. For a stable read/write handle, use `open_shared`. A read-only `PathFile` still requires write access for sidecar coordination.
+
+| Protocol | Coordination | Restrictions |
+| --- | --- | --- |
+| `Native` | Persistent `.fileconcur-lock` | Whole file. Matches the lock used by `SharedFile` |
+| `Injekt` | Persistent `.injekt-lock` | Whole file. The database engine owns its format and recovery |
+| `Striped` | Persistent `.fileconcur-range-lock`, layout record and numbered sidecars | All participants must agree on the layout |
+
+Striped files default to 32 stripes and 64 KiB blocks. A block maps to its block number modulo the stripe count. Collisions may serialize unrelated ranges. Choose 1–256 stripes and a positive block size. A whole-file read opens every stripe, so allow enough file descriptors. A whole-file write locks only the gate exclusively.
+
+Range sets accept nonempty, in-bounds, half-open intervals. Overlaps and adjacent intervals are merged. Gaps remain inaccessible even if their bytes happen to hash to a held lock. Unique stripes are acquired in ascending order with one wait budget for the entire set. Range leases cannot append, resize or sync the file. Use a whole-file write lease after dropping them.
+
+### Upgrading from 0.2
+
+The default stripe mapping is unchanged. Path lease types changed in 0.9, as explained in the [migration guide](MIGRATION.md). Version 0.5 records the stripe layout in a persistent `.layout` sidecar and rejects incompatible 0.5 clients at first use. Older clients do not check that marker. Upgrade every participant before using custom stripes. To change a registered layout, quiesce all participants and migrate data to a fresh path with the desired layout. From 0.6, new clients share a persistent protocol registration. Older clients still bypass it. Quiesce all old writers and check which protocol they used before upgrading. A missing read creates no registration. Never delete the domain, generation, protocol or stripe records. Blocking conflicting leases on the acquiring thread return `NestedLease`. Detection is best effort for leases moved to other threads. Timed and nonblocking operations retain their existing error behavior.
+
+A cooperating native replacement advances the generation before publication. A prior `SharedFile` then returns `StaleHandle` and must be reopened. Explicit `with_exclusive_path` callbacks and failed rename attempts can also conservatively invalidate stable handles. Use `PathFile` for replaceable paths. Noncooperating replacement remains unsupported.
+
+## Publish changes atomically
+
+```rust,no_run
+use fileconcur::{crc32, LockProtocol, PathFile, PublishOptions};
+use std::io;
+
+fn main() -> io::Result<()> {
+    let file = PathFile::new("state.bin", LockProtocol::Native)?;
+    let options = PublishOptions::new().expected_crc32(crc32(b"abcd"));
+    file.publish_snapshot_with(4, &[(2, b"cd"), (0, b"ab")], 2, options)?;
+    file.atomic_update(|copy| {
+        copy.write_all_at(1, b"BC")?;
+        copy.append(b"!")?;
+        Ok(())
+    })?;
+    assert_eq!(file.read()?.crc32()?, crc32(b"aBCd!"));
+    Ok(())
+}
+```
+
+`atomic_update` copies an existing file before applying edits. Budget enough free space for another generation. `publish_snapshot` writes a new generation from complete, disjoint regions and can create the destination. Both hold the whole-file lock until completion. Never reacquire a lease inside the callback. `build_snapshot` remains available to create a private, unpublished file without overwriting another path.
+
+Publication uses one same-directory rename. A failed edit, checksum mismatch or failed rename leaves the original data in place. An interrupted process may leave an uncommitted working copy. The next publication discards it automatically. Call `recover()` for explicit cleanup. Cleanup requires the recognized `.fileconcur-stage` ownership marker and only removes its reserved `.fileconcur-stage.tmp` file. Unknown markers and symlinks fail closed. Recovery never promotes an incomplete candidate.
+
+| Durability | Behavior |
+| --- | --- |
+| `Buffered` | Rename without a data flush |
+| `File` (default) | Sync the working copy before rename |
+| `FileAndDirectory` | Also sync the parent directory on Unix. Windows returns `Unsupported` before editing |
+
+Use `FileError::get(&error)` for structured details. **`PublishedButUnsynced` means the rename succeeded.** Check the live generation before retrying a non-idempotent update. CRC-32 detects accidental corruption. It provides no authentication. The caller supplies the expected value and stores any checksum needed later.
+
+Atomic visibility depends on filesystem replacement support. Power-loss durability depends on the OS, storage and sync policy. A replacement creates a new file identity. Unix access mode bits are copied without set-ID bits. Ownership, custom ACLs, extended attributes, links and alternate streams may change. Use a directory with appropriate access controls.
+
+Up to 16 unlocked coordination handles are kept per open handle and shared across clones. An in-use descriptor is never returned to another lease. Keep sidecars stable even when a lease is idle.
+
+### Integrity and failure handling
+
+Use `publish_verified` to derive a CRC-32 from the input and verify the entire candidate before rename. Retain the returned value externally. `FileOptions::verify_on_read(crc)` checks a full generation under its shared lease and disables mutation and range-only reads. `recover_detailed` reports repairs and discarded working copies. An incomplete known marker is repairable only without a pending candidate.
+
+`FileOptions::retry(RetryPolicy::new(retries, delay))` retries transient errors for replay-safe exact lease reads, positioned writes, pool transfers, path lease opens and file syncs. It never reruns edit callbacks, appends as a whole, or rename. Full disks and denied access fail immediately. Free space or correct permissions before retrying. For in-place batches, inspect `IoPool::write_batch_report` or `read_batch_report`. A rejected batch transfers nothing. Failed regions may have transferred a prefix. Skipped regions were never attempted, while independent chunks can finish. An outer error means a pool failure.
+
+## Batches and buffering
+
+`read_batch` and `write_batch` use a single lease and automatically select up to 64 workers based on logical CPUs, region count, total bytes and the configured cap. Lease-level `read_disjoint` and `write_disjoint` accept an explicit worker count. Regions must be preallocated and nonoverlapping. Validation precedes I/O. An I/O error can leave part of an in-place write applied.
+
+```rust,no_run
+use fileconcur::{IoPool, LockProtocol, PathFile};
+use std::io;
+
+fn main() -> io::Result<()> {
+    let file = PathFile::new("parts.bin", LockProtocol::Native)?;
+    file.create_or_write()?.set_len(8)?;
+    let pool = IoPool::new(2)?;
+    let buffers = pool.write_batch(&file, vec![(4, b"tail".to_vec()), (0, b"head".to_vec())])?;
+    let filled = pool.read_batch(&file, buffers)?;
+    assert_eq!(filled[0].1, b"tail");
+    Ok(())
+}
+```
+
+A `SharedFile` lease also exposes independent `cursor()` objects implementing `Read` and `Seek`, with `Write` on exclusive leases. Use `buffered_reader(capacity)` or `buffered_writer(capacity)` to coalesce small operations. Explicitly flush a buffered writer, drop it, then use `sync_all` if durability matters.
+
+## Optional async API
+
+```toml
+fileconcur = { git = "https://github.com/ParallelCodigo/fileconcur", tag = "v1.0.0-rc.1", features = ["async"] }
+```
+
+`PathFile::read_async`, `write_async`, `atomic_update_async` and `run_async` run on a shared pool of 2–8 workers. Use `AsyncPool::new(workers, capacity)` for isolation. Submission to a full queue returns `WouldBlock`. Dropping the future skips queued jobs and requests cancellation at lock waits. A callback or write already underway may still commit. Never block a worker waiting for a job in the same pool.
+
+## Operating limits
+
+Ordinary writes and batches have no crash rollback. The library does not bypass exclusive OS handles or permissions. Network filesystems, noncooperating writers, hard-link aliases, changing symlinks, hostile directory changes and external replacement are outside the protocol. Keep persistent sidecars and the canonical data path stable.
 
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo doc --locked --all-features --no-deps
+cargo bench --locked --bench workloads
 ```
 
-Tests exercise concurrent readers, blocked writers, independent cursors, overlapping range rejection, concurrent disjoint writes, read-modify-write, appends across independent processes and EOF/overflow handling. No actual user data is used.
-
-## License
-
-MIT.
-
-## New in 0.2.0: replacement-aware and read-only access
-
-The original SharedFile API remains available for files that are never replaced while handles exist. For a database that periodically replaces its data file, use PathFile instead. It opens the current generation only after obtaining the coordination lock; no data handle is retained between leases.
-
-```rust
-use fileconcur::{PathFile, LockProtocol};
-let file = PathFile::new("example.dat", LockProtocol::Injekt)?;
-let mut lease = file.create_or_write()?;
-lease.append(b"example")?;
-lease.sync_all()?;
-# Ok::<(), std::io::Error>(())
-```
-
-The Injekt protocol uses the exact existing .injekt-lock sidecar. It only coordinates I/O; do not edit actual Injekt database bytes directly. The database engine must own serialization, validation and recovery. For cooperating replacement, use with_exclusive_path and publish the prepared snapshot inside the callback. Do not acquire a nested lease in that callback. For read-only data access use PathFile::read_only; the sidecar directory still requires write access. Canonical paths and sidecars must remain stable; renaming the database itself, changing symlinks, hard-link aliases and noncooperating replacement are unsupported.
-
-### Opt-in range coordination
-
-```rust
-use fileconcur::{PathFile, LockProtocol};
-let file = PathFile::new("blocks.bin", LockProtocol::Striped)?;
-file.create_or_write()?.set_len(131072)?;
-let mut left = file.write_range(0..8)?;
-let mut right = file.try_write_range(65536..65544)?;
-left.write_all_at(0,b"abcdefgh")?;
-right.write_all_at(65536,b"ijklmnop")?;
-drop(left);
-drop(right);
-file.write()?.sync_all()?;
-# Ok::<(), std::io::Error>(())
-```
-
-The separate Striped protocol maps 64 KiB blocks onto 32 persistent sidecar locks. Conflicting stripes serialize; disjoint stripes can proceed concurrently across processes. Hash collisions can conservatively serialize unrelated ranges. Whole-file reads lock all stripes in ascending order, and whole-file writes lock the gate exclusively. Range leases cannot resize, append, or sync the entire file. Use a whole write lease after dropping range leases for sync. Do not nest or upgrade leases; multiple acquisitions should use nonblocking attempts or a consistent global order. All users of a file must choose the same protocol: Striped must never be mixed with Native or Injekt. Injekt compatibility mode intentionally does not support range leases.
-
-### Private snapshot construction
-
-```rust
-fileconcur::build_snapshot("unique-private.tmp", 8, &[(0,b"ABCD"),(4,b"EFGH")], 2)?;
-# Ok::<(), std::io::Error>(())
-```
-
-Validates exact coverage before creating a new file, writes with bounded workers, syncs and closes it. It never overwrites an existing path. Use a unique private temporary file: this is not an atomic publication API. The caller must handle the database lock, checksums, publication and directory durability. In-place writes still have no rollback. No external dependencies or unsafe Rust were added.
-
-Windows tests cover compatibility, replacement, read-only data, stripe contention across processes and snapshot validation. Unix builds and performance remain to be verified.
+The CI matrix covers Linux, Windows and macOS, plus Rust 1.89 on Linux. Tests use temporary files and include subprocess contention, interrupted publication, injected failures and reverse-order lock requests.

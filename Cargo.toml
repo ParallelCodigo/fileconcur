@@ -1,11 +1,29 @@
 [package]
 name = "fileconcur"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Cooperative concurrent access to local files with positioned I/O and reader/writer leases"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/ParallelCodigo/fileconcur"
+exclude = ["comparisons/", "fuzz/", ".github/"]
+keywords = ["file", "concurrency", "locking", "snapshot", "io"]
+categories = ["filesystem", "concurrency"]
 
 [dependencies]
+
+[features]
+default = []
+async = []
+
+[[bench]]
+name = "workloads"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[bench]]
+name = "latency"
+harness = false

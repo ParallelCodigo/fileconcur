@@ -8,9 +8,11 @@ use std::{
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
+        static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let p = std::env::temp_dir().join(format!(
-            "fileconcur-v2-{}-{}",
+            "fileconcur-v2-{}-{}-{}",
             std::process::id(),
+            ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -60,7 +62,7 @@ fn read_only_permissions_and_legacy_native_lock() {
     drop(r);
     let mut r = f.read().unwrap();
     assert_eq!(
-        r.write_all_at(0, b"x").unwrap_err().kind(),
+        r.0.write_all_at(0, b"x").unwrap_err().kind(),
         ErrorKind::PermissionDenied
     );
     drop(r);
@@ -99,6 +101,7 @@ fn exact_injekt_sidecar_and_process() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    legacy.unlock().unwrap();
     drop(legacy);
     assert!(f.try_read().is_ok());
 }
@@ -129,8 +132,8 @@ fn range_overlap_and_cross_process() {
     assert!(matches!(f.try_read(),Err(e)if e.kind()==ErrorKind::WouldBlock));
     assert!(matches!(f.try_write(),Err(e)if e.kind()==ErrorKind::WouldBlock));
     assert!(a.write_all_at(7, b"xx").is_err());
-    assert!(a.append(b"x").is_err());
-    assert!(a.set_len(0).is_err());
+    assert!(a.0.append(b"x").is_err());
+    assert!(a.0.set_len(0).is_err());
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "upgrade_tests::worker"])
         .env("FILECONCUR_UPGRADE_CHILD", &path)
